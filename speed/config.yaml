@@ -1,0 +1,17 @@
+streaming:
+  watermark_delay: "10 minutes"      # Ngưỡng watermark chặn dữ liệu trễ
+  trigger_interval: "5 seconds"      # Chu kỳ chạy micro-batch của Spark
+
+delta:
+  rebalance_threshold: 15            # |ΔBikes| > 15 xe -> đánh dấu xe tải điều phối
+  rebalance_ratio: 0.50              # Hoặc biến động >= 50% (1/2) khi trạm đang đầy/cạn
+  max_gap_seconds: 1800              # Quá 30 phút mất kết nối thì chỉ reset mốc t-1
+
+alerts:
+  empty_threshold: 2                 # Cạn xe: num_bikes_available <= 2
+  full_threshold: 2                  # Đầy bãi: num_docks_available <= 2
+  consecutive_cycles: 3              # Phải liên tục 3 chu kỳ mới bật cờ EMPTY / FULL
+  disconnected_seconds: 300          # Mất kết nối: quá 5 phút (300 giây)
+  low_battery_threshold: 20          # Pin yếu: <= 20% (hoặc hết e-bike ở trạm không sạc)
+  cooldown_seconds: 900              # Cooldown: 15 phút (900 giây) mỗi trạm
+  log_path: "speed/logs/alerts_log.jsonl"

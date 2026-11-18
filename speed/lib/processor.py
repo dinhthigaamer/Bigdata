@@ -11,6 +11,7 @@ from typing import Any, Optional, Union
 from speed.lib.config import AlertsConfig, DeltaConfig, SpeedConfig
 
 ALERT_TITLES = {
+    
     "EMPTY": ("🚲", "Cảnh báo cạn xe (EMPTY)"),
     "FULL": ("🅿️", "Cảnh báo đầy bãi (FULL)"),
     "DISCONNECTED": ("📡", "Cảnh báo mất kết nối (DISCONNECTED)"),
