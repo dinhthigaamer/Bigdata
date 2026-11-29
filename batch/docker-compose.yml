@@ -1,0 +1,112 @@
+# Batch Layer: MinIO (S3 chính), SeaweedFS (tùy chọn --profile seaweedfs), Spark 3.5.1, Airflow 2.9.2
+services:
+  minio:
+    image: minio/minio:RELEASE.2024-06-13T22-53-53Z
+    container_name: gbfs-minio
+    hostname: minio
+    ports:
+      - "9000:9000"   # S3 API Endpoint (S3_ENDPOINT=http://localhost:9000)
+      - "9001:9001"   # Web Console UI
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin123}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: gbfs-minio-init
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 3;
+      /usr/bin/mc alias set s3local http://minio:9000 $${S3_ACCESS_KEY:-minioadmin} $${S3_SECRET_KEY:-minioadmin123};
+      /usr/bin/mc mb --ignore-existing s3local/bronze;
+      /usr/bin/mc mb --ignore-existing s3local/silver;
+      /usr/bin/mc mb --ignore-existing s3local/gold;
+      /usr/bin/mc mb --ignore-existing s3local/checkpoints;
+      echo 'Đã khởi tạo xong các bucket: bronze, silver, gold, checkpoints';
+      exit 0;
+      "
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.71
+    container_name: gbfs-seaweedfs
+    hostname: seaweedfs
+    profiles: ["seaweedfs"]
+    ports:
+      - "8333:8333"   # S3 API Endpoint thay thế (S3_ENDPOINT=http://localhost:8333)
+      - "9333:9333"   # Master port
+      - "8080:8080"   # Volume port
+    command: "server -s3 -s3.port=8333 -dir=/data"
+    volumes:
+      - seaweedfs_data:/data
+    restart: unless-stopped
+
+  spark-master:
+    image: apache/spark:3.5.1-scala2.12-java17-python3-ubuntu
+    container_name: gbfs-spark-master
+    hostname: spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8085:8080"   # Spark Master Web UI
+      - "7077:7077"   # Spark Master RPC
+    environment:
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+    volumes:
+      - ../:/opt/workspace
+    restart: unless-stopped
+
+  spark-worker:
+    image: apache/spark:3.5.1-scala2.12-java17-python3-ubuntu
+    container_name: gbfs-spark-worker
+    depends_on:
+      - spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+    volumes:
+      - ../:/opt/workspace
+    restart: unless-stopped
+
+  airflow:
+    image: apache/airflow:2.9.2-python3.11
+    container_name: gbfs-airflow
+    hostname: airflow
+    depends_on:
+      - minio
+    ports:
+      - "8088:8080"   # Airflow Webserver UI
+    environment:
+      PYTHONPATH: /opt/workspace
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+    command: standalone
+    volumes:
+      - ../:/opt/workspace
+      - ./dags:/opt/airflow/dags
+      - airflow_data:/opt/airflow
+    restart: unless-stopped
+
+volumes:
+  minio_data:
+  seaweedfs_data:
+  airflow_data:
+

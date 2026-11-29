@@ -1,0 +1,193 @@
+"""BAT-T2 (Job C): Đọc envelope từ Kafka hoặc JSONL, ghi nguyên bản vào Bronze Parquet."""
+import argparse
+import glob
+import json
+import logging
+import signal
+import time
+import uuid
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import pyarrow as pa
+import pyarrow.fs as pafs
+import pyarrow.parquet as pq
+
+from batch.config import ALL_TOPICS, TOPIC_TO_DATASET, BatchConfig, load_config
+from batch.storage import ensure_local_layout, resolve_pyarrow_fs_and_path
+
+log = logging.getLogger("gbfs.batch.bronze")
+
+RECORD_TYPE_TO_TOPIC = {
+    "station_status": "gbfs.station_status",
+    "station_information": "gbfs.station_information",
+    "weather_message": "weather.open_meteo",
+}
+
+BRONZE_SCHEMA = pa.schema([
+    pa.field("topic", pa.string()),
+    pa.field("message_key", pa.string()),
+    pa.field("raw_envelope", pa.string()),
+    pa.field("schema_version", pa.string()),
+    pa.field("record_type", pa.string()),
+    pa.field("system_id", pa.string()),
+    pa.field("fetched_at", pa.string()),
+    pa.field("bronze_ingest_ts", pa.timestamp("us", tz="UTC")),
+])
+
+
+def _extract_record(raw: str, default_topic: str = "gbfs.station_status", key: Optional[str] = None) -> tuple[Optional[str], dict]:
+    """Trích metadata envelope để chia phân vùng ngày/giờ, giữ nguyên `raw_envelope`."""
+    now = datetime.now(timezone.utc)
+    obj = {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            obj = parsed
+    except json.JSONDecodeError:
+        pass
+
+    record_type = obj.get("record_type")
+    if record_type == "dlq":
+        return None, {}
+    topic = RECORD_TYPE_TO_TOPIC.get(record_type, default_topic)
+    dataset = TOPIC_TO_DATASET.get(topic, "station_status")
+    fetched_at = obj.get("fetched_at")
+
+    part_dt = now
+    if fetched_at:
+        try:
+            dt = datetime.fromisoformat(str(fetched_at).replace("Z", "+00:00"))
+            part_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        except ValueError:
+            pass
+
+    return dataset, {
+        "topic": topic,
+        "message_key": key,
+        "raw_envelope": raw,
+        "schema_version": str(obj["schema_version"]) if obj.get("schema_version") is not None else None,
+        "record_type": record_type,
+        "system_id": obj.get("system_id"),
+        "fetched_at": str(fetched_at) if fetched_at is not None else None,
+        "bronze_ingest_ts": now,
+        "part": (part_dt.year, part_dt.month, part_dt.day, part_dt.hour),
+    }
+
+
+def flush_to_bronze(cfg: BatchConfig, dataset: str, rows: List[dict]) -> int:
+    """Ghi lô bản ghi vào `<bronze>/<dataset>/year=YYYY/month=MM/day=DD/hour=HH/part-*.parquet`."""
+    if not rows:
+        return 0
+    fs, root = resolve_pyarrow_fs_and_path(cfg, "bronze", dataset)
+    by_part: Dict[tuple, List[dict]] = defaultdict(list)
+    for r in rows:
+        by_part[r["part"]].append({k: v for k, v in r.items() if k != "part"})
+
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for (y, m, d, h), items in by_part.items():
+        part_dir = f"{root}/year={y:04d}/month={m:02d}/day={d:02d}/hour={h:02d}"
+        if isinstance(fs, pafs.LocalFileSystem):
+            Path(part_dir).mkdir(parents=True, exist_ok=True)
+        path = f"{part_dir}/part-{ts_tag}-{uuid.uuid4().hex[:6]}.parquet"
+        pq.write_table(pa.Table.from_pylist(items, schema=BRONZE_SCHEMA), path, filesystem=fs, compression="snappy")
+        log.info("[Bronze:%s] +%d bản ghi -> %s", dataset, len(items), path)
+    return len(rows)
+
+
+def read_files(cfg: BatchConfig, patterns: List[str]) -> Dict[str, int]:
+    """Đọc các file JSONL (bỏ qua file DLQ) và ghi xuống Bronze."""
+    buckets: Dict[str, List[dict]] = defaultdict(list)
+    files = sorted({Path(p) for pat in patterns for p in (glob.glob(pat) or [pat]) if Path(p).is_file()})
+    for path in files:
+        if path.name.startswith("ingestion.dlq"):
+            log.info("[Bronze] Bỏ qua file DLQ: %s", path)
+            continue
+        default_topic = next((t for t in ALL_TOPICS if path.name.startswith(t)), "gbfs.station_status")
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    ds, row = _extract_record(line.strip(), default_topic=default_topic)
+                    if ds is not None:
+                        buckets[ds].append(row)
+    return {ds: flush_to_bronze(cfg, ds, rows) for ds, rows in buckets.items()}
+
+
+def read_kafka(cfg: BatchConfig, bootstrap: str, topics: List[str], flush_sec: int) -> Dict[str, int]:
+    """Nghe Kafka, gom lô ghi Bronze Parquet định kỳ kèm commit offset."""
+    from confluent_kafka import Consumer
+
+    c = Consumer({
+        "bootstrap.servers": bootstrap,
+        "group.id": cfg.kafka.consumer_group,
+        "auto.offset.reset": cfg.kafka.starting_offsets,
+        "enable.auto.commit": False,
+    })
+    c.subscribe(topics)
+
+    stop = False
+
+    def _stop(*_) -> None:
+        nonlocal stop
+        stop = True
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, _stop)
+
+    buffers: Dict[str, List[dict]] = defaultdict(list)
+    stats: Dict[str, int] = defaultdict(int)
+    last_flush = time.monotonic()
+
+    try:
+        while not stop:
+            msg = c.poll(1.0)
+            if msg is not None and not msg.error():
+                val = msg.value().decode("utf-8", errors="replace")
+                key = msg.key().decode("utf-8", errors="replace") if msg.key() else None
+                ds, row = _extract_record(val, default_topic=msg.topic(), key=key)
+                if ds is not None:
+                    buffers[ds].append(row)
+
+            total_buf = sum(len(v) for v in buffers.values())
+            if total_buf >= 2000 or (total_buf > 0 and time.monotonic() - last_flush >= flush_sec):
+                for ds, rows in list(buffers.items()):
+                    stats[ds] += flush_to_bronze(cfg, ds, rows)
+                    buffers[ds].clear()
+                c.commit(asynchronous=False)
+                last_flush = time.monotonic()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for ds, rows in list(buffers.items()):
+            stats[ds] += flush_to_bronze(cfg, ds, rows)
+        try:
+            c.commit(asynchronous=False)
+        except Exception:
+            pass
+        c.close()
+    return dict(stats)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="BAT-T2 (Job C): Ghi dữ liệu từ Kafka hoặc JSONL vào Bronze Parquet")
+    ap.add_argument("--file", nargs="+")
+    ap.add_argument("--kafka", default=None)
+    ap.add_argument("--topic", action="append")
+    ap.add_argument("--flush-interval", type=int, default=60)
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    cfg = load_config()
+    ensure_local_layout(cfg)
+
+    if args.file:
+        stats = read_files(cfg, args.file)
+    else:
+        stats = read_kafka(cfg, args.kafka or cfg.kafka.bootstrap_servers, args.topic or list(ALL_TOPICS), args.flush_interval)
+    print("\nTổng kết nạp Bronze:", stats)
+
+
+if __name__ == "__main__":
+    main()
