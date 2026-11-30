@@ -16,7 +16,6 @@ PINNED_VERSIONS: Dict[str, str] = {
     "hadoop_aws": "org.apache.hadoop:hadoop-aws:3.3.4",
     "aws_java_sdk": "com.amazonaws:aws-java-sdk-bundle:1.12.262",
     "spark_sql_kafka": "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1",
-    "minio": "RELEASE.2024-06-13T22-53-53Z",
     "seaweedfs": "3.71",
     "airflow": "2.9.2-python3.11",
 }
@@ -56,7 +55,7 @@ WEATHER_SLOTS_PER_DAY = (24 * 60) // WEATHER_INTERVAL_MINUTES
 
 @dataclass(frozen=True)
 class S3Config:
-    endpoint: str = field(default_factory=lambda: os.getenv("S3_ENDPOINT", "http://localhost:9000"))
+    endpoint: str = field(default_factory=lambda: os.getenv("S3_ENDPOINT", "http://localhost:8333"))
     access_key: str = field(default_factory=lambda: os.getenv("S3_ACCESS_KEY", "minioadmin"))
     secret_key: str = field(default_factory=lambda: os.getenv("S3_SECRET_KEY", "minioadmin123"))
     region: str = field(default_factory=lambda: os.getenv("S3_REGION", "us-east-1"))
