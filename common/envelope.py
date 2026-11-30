@@ -45,6 +45,78 @@ class EnvelopeBase(BaseModel):
         raise NotImplementedError
 
 
+# ------------------------------------------------------------------ RAW
+class RawEnvelope(EnvelopeBase):
+    """Bản sao NGUYÊN TRẠNG của một HTTP response, phục vụ phát lại (replay) về sau.
+
+    Chủ ý KHÔNG chuẩn hóa, KHÔNG tách theo trạm/theo mốc thời gian, KHÔNG validate payload:
+    một response = một message. Như vậy dữ liệu lỗi, thiếu trường hay schema lạ vẫn được
+    giữ lại đầy đủ; khi sửa xong normalize/parser thì đọc lại raw và chạy lại pipeline.
+
+    - payload: body JSON đã parse, giữ nguyên cấu trúc như nguồn trả về.
+    - url: URL đã gọi (đã gồm query string, nên thời tiết không cần lưu params riêng).
+    - body_sha256 / body_bytes: tính trên bytes gốc, để phát hiện trùng và kiểm tra toàn vẹn.
+    - source_*: chỉ "nhìn lén" best-effort từ body; không bao giờ làm hỏng việc lưu raw.
+    """
+    topic: ClassVar[str] = "raw.http_response"
+    record_type: Literal["raw_response"] = "raw_response"
+
+    source_kind: str            # "gbfs" | "open-meteo" ...
+    # "station_status", "station_information", "forecast" ...
+    feed_name: str
+    url: str
+    http_status: int
+    body_sha256: str
+    body_bytes: int
+
+    # body nguyên trạng (ghi đè kiểu BaseModel của lớp cha)
+    payload: Any
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        system_id: str,
+        source_kind: str,
+        feed_name: str,
+        body: Any,
+        url: str,
+        http_status: int,
+        body_sha256: str,
+        body_bytes: int,
+    ):
+        version = last_updated = ttl = None
+        try:
+            if isinstance(body, dict):
+                v = body.get("version")
+                version = str(v) if v is not None else None
+                last_updated = to_dt(body.get("last_updated"))
+                t = body.get("ttl")
+                ttl = int(t) if isinstance(t, (int, float)) else None
+        except Exception:
+            # Dữ liệu lạ cũng phải lưu được: bỏ qua metadata thay vì ném lỗi
+            version = last_updated = ttl = None
+
+        return cls(
+            system_id=system_id,
+            source_kind=source_kind,
+            feed_name=feed_name,
+            url=url,
+            http_status=http_status,
+            body_sha256=body_sha256,
+            body_bytes=body_bytes,
+            source_version=version,
+            source_last_updated=last_updated,
+            source_ttl=ttl,
+            payload=body,
+        )
+
+    def key(self) -> str:
+        # Theo nguồn + feed: giữ thứ tự theo thời gian trong cùng partition.
+        # Topic raw nên dùng retention theo thời gian, KHÔNG dùng log compaction.
+        return f"{self.system_id}:{self.feed_name}"
+
+
 # ------------------------------------------------------------------ GBFS
 class GbfsEnvelope(EnvelopeBase):
     """Logic chung của các feed GBFS: metadata nằm ở cấp feed (version, last_updated, ttl)."""
@@ -145,7 +217,7 @@ class DlqEnvelope(EnvelopeBase):
 # --------------------------------------------------------------- Parse
 AnyEnvelope = Annotated[
     Union[StationStatusEnvelope, StationInfoEnvelope,
-          WeatherEnvelope, DlqEnvelope],
+          WeatherEnvelope, DlqEnvelope, RawEnvelope],
     Field(discriminator="record_type"),
 ]
 _adapter = TypeAdapter(AnyEnvelope)

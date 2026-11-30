@@ -750,10 +750,16 @@
 #     },
 # ]
 
+
 SYSTEMS = [
     {
-        "url": "https://gbfs.bcycle.com/bcycle_aventura/gbfs.json",
-        "version": "1.1",
-        "system_id": "aven"
-    }
+        "url": "https://gbfs.citibikenyc.com/gbfs/2.3/gbfs.json",
+        "version": "2.3",
+        "system_id": "citi-bike-nyc",
+    },
+    {
+        "url": "https://gbfs.velobixi.com/gbfs/2-2/gbfs.json",
+        "version": "2.2",
+        "system_id": "velobixi",
+    },
 ]
