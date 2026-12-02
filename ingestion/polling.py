@@ -324,30 +324,6 @@ def run_task(session, sink, task, all_tasks: list) -> float:
         return run_weather_task(session, sink, task)
     return run_feed_task(session, sink, task, all_tasks)
 
-
-# def run_weather_task(session, sink, task: WeatherTask) -> float:
-#     (phiên bản cũ, chưa có DLQ - giữ lại để tham khảo)
-#     loc = task.location
-#     try:
-#         params = {**WEATHER_PARAMS,
-#                   "latitude": loc["latitude"], "longitude": loc["longitude"]}
-#         data = get_json(session, WEATHER_URL, params)
-#         task.failures = 0
-#         messages = parse_weather_response(data, loc["location_id"])
-#         records = [WeatherEnvelope.build(m) for m in messages]
-#         sink.send(WeatherEnvelope.topic, loc["location_id"], records)
-#         log.info("[%s] %d bản ghi (%d observed, %d forecast)", task.label, len(records),
-#                  sum(m.data_type == "observed" for m in messages),
-#                  sum(m.data_type == "forecast" for m in messages))
-#         return WEATHER_INTERVAL
-#     except (requests.RequestException, ValueError, KeyError) as e:
-#         task.failures += 1
-#         backoff = min(MAX_BACKOFF, MIN_INTERVAL * 2 ** task.failures)
-#         log.warning("[%s] lỗi (%s) lần %d, thử lại sau %ss",
-#                     task.label, e, task.failures, backoff)
-#         return backoff
-#     except (ValueError, KeyError) as e:
-#         sink.send_to_dlq(task, e)
 def run_weather_task(session, sink, task: WeatherTask) -> float:
     """Poll thời tiết Open-Meteo cho một địa điểm, trả về số giây chờ đến lần poll sau.
 
@@ -561,7 +537,10 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
 
         return backoff
 
-
+# 
+def from_raw_to_kafka(sink, envelope):
+  pass
+  
 def main() -> None:
     """Điểm vào chương trình: đọc tham số, dựng task, chạy vòng lặp lập lịch.
 

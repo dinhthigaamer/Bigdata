@@ -7,13 +7,18 @@
 import argparse
 import json
 from collections import Counter
-
+import logging
 from common.envelope import (EnvelopeBase, StationInfoEnvelope, StationStatusEnvelope,
                              WeatherEnvelope, parse_envelope)
 
 ALL_TOPICS = [c.topic for c in (
     StationStatusEnvelope, StationInfoEnvelope, WeatherEnvelope)]
 
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S"
+)
 
 def handle(raw) -> EnvelopeBase:
     """raw: dict, chuỗi hoặc bytes. Ném ValueError nếu sai phiên bản hoặc payload không hợp lệ."""
@@ -58,6 +63,7 @@ def read_kafka(bootstrap: str, topics: list[str], stats: Counter) -> None:
                 print("Kafka lỗi:", msg.error())
                 continue
             try:
+                logging.debug("Nhận %s[%d]@%d: %s", msg.topic(), msg.partition(), msg.offset(), msg.value())
                 stats[handle(msg.value()).record_type] += 1
             except ValueError as e:
                 stats["error"] += 1

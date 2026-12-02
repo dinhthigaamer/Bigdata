@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/schemas/dlq.v1.json",
+  "title": "dlq",
+  "type": "object",
+  "description": "Message lỗi (không qua được schema / không parse được / không fetch được).",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "system_id": {
+      "type": "string"
+    },
+    "source": {
+      "enum": [
+        "sim",
+        "gbfs"
+      ]
+    },
+    "original_topic": {
+      "type": "string"
+    },
+    "error_type": {
+      "enum": [
+        "schema_validation",
+        "parse_error",
+        "fetch_error"
+      ]
+    },
+    "error_message": {
+      "type": "string"
+    },
+    "key": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "payload": {
+      "type": "string",
+      "description": "Payload gốc dạng chuỗi JSON."
+    },
+    "failed_at": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "schema_version",
+    "system_id",
+    "source",
+    "original_topic",
+    "error_type",
+    "error_message",
+    "payload",
+    "failed_at"
+  ],
+  "additionalProperties": false
+}

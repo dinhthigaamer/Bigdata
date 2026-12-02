@@ -202,8 +202,8 @@ def main():
     # )
 
     paths = [
-        Path('../out_real/gbfs.station_status.citi-bike-nyc.jsonl'),
-        Path('../out_real/weather.open_meteo.nyc.jsonl')
+        Path('/home/pthi35/code/Hust/2026_1/Pig Data/btl_bigdata/data/raw/raw.http_response.lyft_nyc.jsonl'),
+        # Path('btl_bigdata/data/raw/weather.open_meteo.nyc.jsonl')
     ]
 
     if not paths:

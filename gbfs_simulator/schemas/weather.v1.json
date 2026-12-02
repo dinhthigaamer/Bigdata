@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/schemas/weather.v1.json",
+  "title": "weather",
+  "description": "Một bản ghi thời tiết 15 phút, field/đơn vị theo Open-Meteo minutely_15. Key = 'lat,lon'. Event time = time (GMT).",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "system_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "enum": [
+        "sim",
+        "gbfs"
+      ]
+    },
+    "ingested_at": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Epoch giây theo đồng hồ của producer (simulator: đồng hồ mô phỏng)."
+    },
+    "latitude": {
+      "type": "number",
+      "minimum": -90,
+      "maximum": 90
+    },
+    "longitude": {
+      "type": "number",
+      "minimum": -180,
+      "maximum": 180
+    },
+    "time": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}$"
+    },
+    "interval": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "temperature_2m": {
+      "type": "number",
+      "minimum": -90,
+      "maximum": 60
+    },
+    "relative_humidity_2m": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "precipitation": {
+      "type": "number",
+      "minimum": 0
+    },
+    "rain": {
+      "type": "number",
+      "minimum": 0
+    },
+    "snowfall": {
+      "type": "number",
+      "minimum": 0
+    },
+    "wind_speed_10m": {
+      "type": "number",
+      "minimum": 0
+    },
+    "wind_direction_10m": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 360
+    },
+    "wind_gusts_10m": {
+      "type": "number",
+      "minimum": 0
+    },
+    "visibility": {
+      "type": "number",
+      "minimum": 0
+    },
+    "weather_code": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 99
+    }
+  },
+  "required": [
+    "schema_version",
+    "system_id",
+    "source",
+    "ingested_at",
+    "latitude",
+    "longitude",
+    "time",
+    "temperature_2m",
+    "precipitation",
+    "wind_speed_10m",
+    "weather_code"
+  ],
+  "additionalProperties": false
+}

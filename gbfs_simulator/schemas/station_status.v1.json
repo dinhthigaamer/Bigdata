@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.local/schemas/station_status.v1.json",
+  "title": "station.status",
+  "description": "Trạng thái trạm (GBFS station_status). Key = station_id. Event time = last_reported.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "system_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "enum": [
+        "sim",
+        "gbfs"
+      ]
+    },
+    "ingested_at": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Epoch giây theo đồng hồ của producer (simulator: đồng hồ mô phỏng)."
+    },
+    "station_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "num_bikes_available": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "num_bikes_disabled": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "num_docks_available": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "num_docks_disabled": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "num_ebikes_available": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "is_installed": {
+      "type": "boolean"
+    },
+    "is_renting": {
+      "type": "boolean"
+    },
+    "is_returning": {
+      "type": "boolean"
+    },
+    "last_reported": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "schema_version",
+    "system_id",
+    "source",
+    "ingested_at",
+    "station_id",
+    "num_bikes_available",
+    "is_installed",
+    "is_renting",
+    "is_returning",
+    "last_reported"
+  ],
+  "additionalProperties": false
+}
