@@ -11,3 +11,6 @@ serving/clickhouse/.env
 
 **/data/
 **/logs/
+
+out_real/
+data/

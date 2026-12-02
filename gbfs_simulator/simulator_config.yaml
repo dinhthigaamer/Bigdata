@@ -1,0 +1,135 @@
+seed: 42
+
+kafka:
+  bootstrap_servers: localhost:9092
+  # khoá logic -> tên topic thật. Các topic này cũng được docker compose (kafka-init) tạo sẵn.
+  topics:
+    station_info:   {name: gbfs.station_information,   partitions: 1, config: {cleanup.policy: compact}}
+    station_status: {name: gbfs.station_status, partitions: 3, config: {retention.ms: "86400000"}}
+    vehicle_status: {name: vehicle.status, partitions: 3, config: {retention.ms: "86400000"}}
+    weather:        {name: weather.open_meteo,        partitions: 1, config: {retention.ms: "604800000"}}
+    dlq:            {name: ingestion.dlq,            partitions: 1, config: {retention.ms: "1209600000"}}
+  producer:
+    linger_ms: 50
+    compression: lz4
+
+gbfs:
+  version: "2.3"
+  system_id: sim_bikeshare
+
+# Mọi message đều được validate theo schemas/*.json trước khi gửi; sai schema -> topic dlq.
+dlq:
+  inject_invalid_rate: 0.002    # tỉ lệ message cố tình làm hỏng để kiểm thử DLQ (0 = tắt)
+
+# Xe tự do ngoài trạm -> topic vehicle.status. Xe đang chạy không có trong feed; đậu xong mới báo.
+vehicles:
+  enabled: true
+  num_vehicles: 150
+  vehicle_type_id: ebike
+  ttl_seconds: 300              # chu kỳ báo cáo xe đang đậu (giây MÔ PHỎNG)
+  radius_km: 8
+  profile_zone: center          # dùng đường cong nhu cầu của khu này
+  rent_rate_scale: 0.15         # lượt thuê/giờ/xe = intensity(giờ) * hệ số này * hệ số kịch bản/thời tiết
+  trip_km: [0.8, 5.0]
+  speed_kmh: 15
+  initial_range_m: [20000, 60000]
+  low_range_m: 3000             # dưới ngưỡng này -> is_disabled cho tới khi được sạc/thay pin
+  recharge_minutes: [30, 90]
+  breakdown_prob_per_trip: 0.01
+
+simulation:
+  num_stations: 2000
+  capacity_range: [15, 40]
+  disabled_bikes_max: 2        # số xe hỏng tối đa mỗi trạm (cố định theo trạm)
+  start_hour: 5.0              # giờ địa phương bắt đầu mô phỏng (hôm nay)
+  timezone: America/New_York      # giờ địa phương dùng cho hai đỉnh sáng/chiều
+  speedup: 60                  # 1 giây thật = 60 giây mô phỏng
+  tick_real_seconds: 0.25      # bước cập nhật động lực học (giây thật)
+  ttl_seconds: 30              # chu kỳ báo cáo mỗi trạm (giây MÔ PHỎNG)
+
+city:                          # trùng điểm đo của dữ liệu Open-Meteo
+  center_lat: 40.710335
+  center_lon: -73.99308
+
+# Poisson không thuần nhất: lambda(h) = base + sum(amp * exp(-(h-hour)^2 / (2*sigma^2)))
+# đơn vị lambda: lượt/giờ/trạm. Hai đỉnh sáng ~8h và chiều ~18h, ngược chiều giữa khu dân cư và văn phòng.
+zones:
+  residential:
+    share: 0.5
+    radius_km: [4, 10]
+    initial_fill: [0.6, 0.9]
+    rent:
+      base: 1.5
+      peaks: [{hour: 8, amp: 9, sigma: 1.2}, {hour: 18, amp: 3, sigma: 1.5}]
+    return:
+      base: 1.5
+      peaks: [{hour: 8, amp: 2, sigma: 1.2}, {hour: 18, amp: 9, sigma: 1.5}]
+  office:
+    share: 0.3
+    radius_km: [2, 5]
+    initial_fill: [0.1, 0.4]
+    rent:
+      base: 1.5
+      peaks: [{hour: 8, amp: 2, sigma: 1.2}, {hour: 18, amp: 9, sigma: 1.5}]
+    return:
+      base: 1.5
+      peaks: [{hour: 8, amp: 9, sigma: 1.2}, {hour: 18, amp: 3, sigma: 1.5}]
+  center:
+    share: 0.2
+    radius_km: [0, 2.5]
+    initial_fill: [0.4, 0.6]
+    rent:
+      base: 2.0
+      peaks: [{hour: 8, amp: 5, sigma: 1.3}, {hour: 18, amp: 5, sigma: 1.5}]
+    return:
+      base: 2.0
+      peaks: [{hour: 8, amp: 5, sigma: 1.3}, {hour: 18, amp: 5, sigma: 1.5}]
+
+token_bucket:
+  capacity: 500
+  refill_per_sec: 200
+
+# Thời lượng tính theo phút MÔ PHỎNG. "auto": tự kích hoạt (xác suất/giờ mô phỏng, hoặc theo giờ cố định).
+scenarios:
+  storm:
+    duration_minutes: [90, 240]
+    rent_multiplier: 0.25              # chỉ dùng khi weather.enabled = false; nếu bật weather,
+    return_multiplier: 0.25            # bão ép thời tiết mưa to và nhu cầu giảm theo weather.demand_factor
+    closed_station_fraction: 0.08      # trạm ngập: is_renting = is_returning = false
+    auto: {prob_per_sim_hour: 0.01}
+  truck:                               # xe tải điều phối: lấy xe ở trạm đầy, đổ vào trạm trống
+    stops: 4
+    bikes_per_stop: 10
+    truck_capacity: 30
+    full_threshold: 0.85
+    empty_threshold: 0.15
+    minutes_between_stops: [4, 8]
+    auto: {prob_per_sim_hour: 0.0, schedule_hours: [6.0, 10.5, 14.0, 20.0]}
+  outage:                              # mất kết nối
+    station_fraction: 0.05
+    duration_minutes: [5, 15]
+    replay: true                       # gửi dồn sau khi nối lại
+    duplicate_prob: 0.2
+    shuffle: true                      # sai thứ tự
+    auto: {prob_per_sim_hour: 0.15}
+
+# Thời tiết giả lập, field/đơn vị giống Open-Meteo minutely_15 (message flat, 1 bản ghi / 15 phút mô phỏng)
+weather:
+  enabled: true
+  interval_minutes: 15
+  initial_regime: dry
+  temp_mean_c: 10.0             # đổi theo mùa (nhiệt độ <= snow_threshold_c và có mưa => tuyết)
+  temp_amp_c: 3.0
+  snow_threshold_c: 0.5
+  # xác suất chuyển trạng thái mỗi 15 phút; hàng/cột theo thứ tự dry, light, moderate, heavy
+  transition:
+    - [0.960, 0.030, 0.008, 0.002]
+    - [0.150, 0.700, 0.120, 0.030]
+    - [0.050, 0.250, 0.550, 0.150]
+    - [0.020, 0.100, 0.280, 0.600]
+  precip_mm_ranges: {light: [0.1, 0.5], moderate: [0.5, 2.5], heavy: [2.5, 9.0]}   # mm / 15 phút
+  visibility_m_ranges: {dry: [10000, 24000], light: [4000, 12000], moderate: [2000, 6000], heavy: [500, 3000]}
+  # hệ số nhân nhu cầu thuê/trả xe theo thời tiết
+  demand_factor: {dry: 1.0, light: 0.8, moderate: 0.55, heavy: 0.3, snow: 0.4}
+  wind_threshold_kmh: 40
+  wind_factor: 0.7

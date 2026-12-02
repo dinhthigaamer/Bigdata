@@ -13,3 +13,5 @@ requests==2.34.2
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 urllib3==2.8.0
+pandas>=2.2.0
+pyarrow>=16.0.0
