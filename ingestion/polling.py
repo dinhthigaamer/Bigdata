@@ -11,6 +11,11 @@ Chạy liên tục (file):  python polling.py
 Chạy với Kafka:        python polling.py --sink kafka --kafka localhost:9092
 Thu thập raw (để replay): thêm --raw, vd: python polling.py --raw
     -> lưu nguyên response HTTP (chưa chuẩn hóa) vào topic/file `raw.http_response`
+Chỉ thu thập raw, không chuẩn hóa: python polling.py --raw-only
+    -> mọi feed (station_status, station_information, free_bike_status) chỉ lưu raw
+`free_bike_status` luôn được lưu dạng raw (chưa có schema chuẩn hóa).
+Hệ thống nào thiếu một feed (vd: không có station_status) thì chỉ task của feed đó bị bỏ
+qua, các feed còn lại vẫn chạy bình thường; feed thiếu được kiểm tra lại mỗi giờ.
 
 Luồng tổng quát:
     main() -> tạo danh sách task (FeedTask / WeatherTask)
@@ -48,6 +53,13 @@ FEEDS = {
     "station_information": (StationInfoEnvelope, normalize_information),
 }
 
+# Feed chỉ thu thập raw (chưa có schema/hàm chuẩn hóa): lưu nguyên response vào raw.http_response.
+# Lưu ý: MỌI feed đều là tùy chọn, hệ thống nào thiếu feed nào thì task đó tự bỏ qua.
+RAW_ONLY_FEEDS = {"free_bike_status"}
+
+# Toàn bộ feed sẽ được poll cho mỗi hệ thống
+FEED_NAMES = [*FEEDS, *sorted(RAW_ONLY_FEEDS)]
+
 # Địa điểm lấy thời tiết (location_id khớp với hệ thống GBFS cùng thành phố)
 LOCATIONS = [
     {"location_id": "nyc", "latitude": 40.7128, "longitude": -74.0060},
@@ -73,6 +85,8 @@ DEFAULT_TTL = 60       # dùng khi feed không báo ttl
 UNCHANGED_RETRY = 5    # snapshot chưa đổi -> hỏi lại sau ngần này giây
 MAX_BACKOFF = 300      # giây, trần của thời gian backoff khi lỗi
 HTTP_TIMEOUT = 10      # giây, timeout cho mỗi request HTTP
+# giây, feed không có trong gbfs.json -> đọc lại index sau ngần này
+MISSING_FEED_RECHECK = 3600
 
 
 # ---------------------------------------------------------------- HTTP / GBFS
@@ -215,6 +229,8 @@ class FeedTask:
     failures: int = 0              # số lần lỗi liên tiếp (dùng tính backoff)
     # True -> lưu nguyên response vào topic raw trước khi chuẩn hóa
     collect_raw: bool = False
+    # True -> chỉ lưu raw, bỏ qua chuẩn hóa/DLQ (free_bike_status hoặc chế độ --raw-only)
+    raw_only: bool = False
 
     @property
     def label(self) -> str:
@@ -254,13 +270,14 @@ def discover(session: requests.Session, tasks: list, system: dict) -> None:
 
 
 def capture_raw(sink, system_id: str, source_kind: str, feed_name: str,
-                body: dict, meta: dict) -> None:
+                body: dict, meta: dict) -> bool:
     """Lưu nguyên response HTTP (chưa chuẩn hóa) vào topic raw, phục vụ replay về sau.
 
     - Một response = một RawEnvelope; không tách theo trạm, không validate payload.
     - Được gọi NGAY SAU khi tải thành công và TRƯỚC khi chuẩn hóa, nên dữ liệu sai định dạng
       vẫn được giữ lại (kể cả khi sau đó bị đẩy vào DLQ).
     - Không bao giờ làm hỏng luồng chính: mọi lỗi chỉ được log cảnh báo.
+    - Trả về True nếu đã ghi thành công, False nếu lỗi (feed raw-only dựa vào đây để retry).
     - Tên file JSONL thay ':' bằng '-' (vd: open-meteo:nyc -> open-meteo-nyc) để hợp lệ trên Windows.
     """
     try:
@@ -272,9 +289,20 @@ def capture_raw(sink, system_id: str, source_kind: str, feed_name: str,
             **meta,
         )
         sink.send(RawEnvelope.topic, system_id.replace(":", "-"), [record])
+        return True
     except Exception as e:
         log.warning("[raw %s/%s] không lưu được raw: %s",
                     system_id, feed_name, e)
+        return False
+
+
+def count_items(feed: dict) -> Optional[int]:
+    """Đếm số xe/trạm trong snapshot GBFS để log (v2: bikes/stations, v3: vehicles/stations)."""
+    data = feed.get("data") or {}
+    for key in ("bikes", "vehicles", "stations"):
+        if isinstance(data.get(key), list):
+            return len(data[key])
+    return None
 
 
 def worker_run(sink, task, tasks):
@@ -426,7 +454,12 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
             discover(session, all_tasks, task.system)
 
             if not task.url:
-                raise KeyError(f"feed {task.feed_name} không tồn tại")
+                # Hệ thống không cung cấp feed này (vd: hệ thống dock-less không có
+                # station_status). Không coi là lỗi: bỏ qua, các feed khác vẫn chạy,
+                # và thỉnh thoảng đọc lại gbfs.json phòng khi feed xuất hiện sau.
+                log.info("[%s] hệ thống không có feed này, bỏ qua (kiểm tra lại sau %ss)",
+                         task.label, MISSING_FEED_RECHECK)
+                return MISSING_FEED_RECHECK
 
         feed, meta = fetch_json(session, task.url)
 
@@ -444,8 +477,22 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
             log.debug("[%s] chưa có snapshot mới", task.label)
             return UNCHANGED_RETRY
 
-        envelope_cls, normalize = FEEDS[task.feed_name]
         system_id = task.system["system_id"]
+
+        # Feed chỉ thu thập raw: lưu nguyên response, không chuẩn hóa, không DLQ
+        if task.raw_only:
+            if not capture_raw(sink, system_id, "gbfs", task.feed_name, feed, meta):
+                # Chưa lưu được -> không đánh dấu đã xử lý, backoff rồi thử lại snapshot này
+                task.failures += 1
+                return min(MAX_BACKOFF, MIN_INTERVAL * 2 ** task.failures)
+
+            task.last_updated = last_updated
+            task.failures = 0
+            log.info("[%s] đã lưu raw (%s mục, last_updated=%s, ttl=%ss)",
+                     task.label, count_items(feed), last_updated, interval)
+            return next_interval_for(task, interval)
+
+        envelope_cls, normalize = FEEDS[task.feed_name]
 
         # Lưu nguyên snapshot mới (sau dedupe, trước chuẩn hóa) nếu bật --raw
         if task.collect_raw:
@@ -531,6 +578,8 @@ def main() -> None:
         description="Polling GBFS + thời tiết prototype")
     ap.add_argument("--raw", action="store_true",
                     help="lưu thêm nguyên response HTTP (chưa chuẩn hóa) vào raw.http_response để replay")
+    ap.add_argument("--raw-only", action="store_true",
+                    help="chỉ lưu raw cho mọi feed GBFS, không chuẩn hóa (free_bike_status luôn là raw)")
     ap.add_argument("--sink", choices=["file", "kafka"], default="file")
     ap.add_argument("--out-dir", default="out")
     ap.add_argument("--kafka", default="localhost:9092",
@@ -550,8 +599,13 @@ def main() -> None:
     session = requests.Session()
     session.headers["User-Agent"] = "gbfs-polling-prototype/0.1"
 
-    tasks = [FeedTask(system=s, feed_name=name, collect_raw=args.raw)
-             for s in SYSTEMS for name in FEEDS]
+    tasks = []
+    for s in SYSTEMS:
+        for name in FEED_NAMES:
+            raw_only = args.raw_only or name in RAW_ONLY_FEEDS
+            tasks.append(FeedTask(system=s, feed_name=name,
+                                  collect_raw=args.raw or raw_only,
+                                  raw_only=raw_only))
     tasks += [WeatherTask(location=loc, collect_raw=args.raw)
               for loc in LOCATIONS]
 
