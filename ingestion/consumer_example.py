@@ -51,19 +51,22 @@ def read_files(paths: list[str], stats: Counter) -> None:
 def read_kafka(bootstrap: str, topics: list[str], stats: Counter) -> None:
     # import muộn để đọc file không cần thư viện
     from confluent_kafka import Consumer
-    c = Consumer({"bootstrap.servers": bootstrap, "group.id": "gbfs-demo",
+    c = Consumer({"bootstrap.servers": bootstrap, "group.id": "gbfs-demo","enable.auto.commit": False,
                   "auto.offset.reset": "earliest"})
     c.subscribe(topics)
     try:
+        print(f"Nghe Kafka {bootstrap} topic={topics} (Ctrl-C để dừng)")
         while True:
             msg = c.poll(1.0)
+            print(msg)
             if msg is None:
                 continue
             if msg.error():
                 print("Kafka lỗi:", msg.error())
                 continue
             try:
-                logging.debug("Nhận %s[%d]@%d: %s", msg.topic(), msg.partition(), msg.offset(), msg.value())
+                c.commit(asynchronous=False)
+                # logging.debug("Nhận %s[%d]@%d: %s", msg.topic(), msg.partition(), msg.offset(), msg.value())
                 stats[handle(msg.value()).record_type] += 1
             except ValueError as e:
                 stats["error"] += 1

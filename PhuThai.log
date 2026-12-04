@@ -1,0 +1,48 @@
+- command: docker logs --tail 100 spark-speed
+- output:
+26/12/04 17:20:29 WARN NativeCodeLoader: Unable to load native-hadoop library for your platform... using builtin-java classes where applicable
+Setting default log level to "WARN".
+To adjust logging level use sc.setLogLevel(newLevel). For SparkR, use setLogLevel(newLevel).
+26/12/04 17:20:35 WARN ResolveWriteToStream: spark.sql.adaptive.enabled is not supported in streaming DataFrames/Datasets and will be disabled.
+2026-12-04 17:20:35,823 INFO [speed.job_a_console] Streaming query started: id=8a23df7e-1af4-4f66-9da9-4674c9d3af5b name=job_a_station_status_console
+26/12/04 17:20:36 WARN AdminClientConfig: These configurations '[key.deserializer, value.deserializer, enable.auto.commit, max.poll.records, auto.offset.reset]' were supplied but are not used yet.
+26/12/04 17:30:09 WARN HDFSBackedStateStoreProvider: The state for version 18 doesn't exist in loadedMaps. Reading snapshot file and delta files if needed...Note that this is normal for the first batch of starting query.
+26/12/04 17:30:09 WARN HDFSBackedStateStoreProvider: The state for version 18 doesn't exist in loadedMaps. Reading snapshot file and delta files if needed...Note that this is normal for the first batch of starting query.
+26/12/04 17:30:09 WARN HDFSBackedStateStoreProvider: The state for version 18 doesn't exist in loadedMaps. Reading snapshot file and delta files if needed...Note that this is normal for the first batch of starting query.
+26/12/04 17:30:09 WARN HDFSBackedStateStoreProvider: The state for version 18 doesn't exist in loadedMaps. Reading snapshot file and delta files if needed...Note that this is normal for the first batch of starting query.
+-------------------------------------------
+Batch: 18
+-------------------------------------------
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+|system_id|station_id|last_reported|snapshot_ts|event_ts|num_bikes_available|num_ebikes_available|num_docks_available|is_renting|is_returning|kafka_partition|kafka_offset|
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+
+2026-12-04 17:30:09,731 INFO [speed.job_a_console] [Batch #18] input=3663 | output=0 | state_total=0 | state_updated=0 | dropped_late=0 | watermark=1970-01-01T00:00:00.000Z
+-------------------------------------------
+Batch: 19
+-------------------------------------------
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+|system_id|station_id|last_reported|snapshot_ts|event_ts|num_bikes_available|num_ebikes_available|num_docks_available|is_renting|is_returning|kafka_partition|kafka_offset|
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+
+2026-12-04 17:30:21,848 INFO [speed.job_a_console] [Batch #19] input=1144 | output=0 | state_total=0 | state_updated=0 | dropped_late=0 | watermark=1970-01-01T00:00:00.000Z
+-------------------------------------------
+Batch: 20
+-------------------------------------------
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+|system_id|station_id|last_reported|snapshot_ts|event_ts|num_bikes_available|num_ebikes_available|num_docks_available|is_renting|is_returning|kafka_partition|kafka_offset|
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+
+2026-12-04 17:30:36,594 INFO [speed.job_a_console] [Batch #20] input=1144 | output=0 | state_total=0 | state_updated=0 | dropped_late=0 | watermark=1970-01-01T00:00:00.000Z
+-------------------------------------------
+Batch: 21
+-------------------------------------------
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+|system_id|station_id|last_reported|snapshot_ts|event_ts|num_bikes_available|num_ebikes_available|num_docks_available|is_renting|is_returning|kafka_partition|kafka_offset|
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
++---------+----------+-------------+-----------+--------+-------------------+--------------------+-------------------+----------+------------+---------------+------------+
+
+2026-12-04 17:30:41,332 INFO [speed.job_a_console] [Batch #21] input=1144 | output=0 | state_total=0 | state_updated=0 | dropped_late=0 | watermark=1970-01-01T00:00:00.000Z

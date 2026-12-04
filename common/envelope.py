@@ -137,13 +137,13 @@ class GbfsEnvelope(EnvelopeBase):
 
 
 class StationStatusEnvelope(GbfsEnvelope):
-    topic: ClassVar[str] = "gbfs.station_status"
-    record_type: Literal["station_status"] = "station_status"
+    topic: ClassVar[str] = "station.status"
+    record_type: Literal["station_status"] = "station.status"
     payload: StationStatus
 
 
 class StationInfoEnvelope(GbfsEnvelope):
-    topic: ClassVar[str] = "gbfs.station_information"
+    topic: ClassVar[str] = "station.info"
     record_type: Literal["station_information"] = "station_information"
     payload: StationInfo
 
@@ -151,7 +151,7 @@ class StationInfoEnvelope(GbfsEnvelope):
 # --------------------------------------------------------------- Weather
 class WeatherEnvelope(EnvelopeBase):
     """Thời tiết: không có feed-level metadata, system_id suy ra từ location_id."""
-    topic: ClassVar[str] = "weather.open_meteo"
+    topic: ClassVar[str] = "weather"
     record_type: Literal["weather_message"] = "weather_message"
     payload: WeatherMessage
 
