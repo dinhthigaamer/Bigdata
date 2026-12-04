@@ -8,7 +8,7 @@ Mọi task tự backoff khi lỗi và đẩy envelope đã chuẩn hóa ra sink.
 Cài đặt:   pip install requests "pydantic>=2"      (thêm: confluent-kafka nếu dùng Kafka)
 Chạy thử:  python polling.py --once                 # poll 1 vòng, ghi JSONL vào ./out
 Chạy liên tục (file):  python polling.py
-Chạy với Kafka:        python polling.py --sink kafka --kafka localhost:9092
+Chạy với Kafka:        python -m ingestion.polling --sink kafka --kafka localhost:9092
 Thu thập raw (để replay): thêm --raw, vd: python polling.py --raw
     -> lưu nguyên response HTTP (chưa chuẩn hóa) vào topic/file `raw.http_response`
 Chỉ thu thập raw, không chuẩn hóa: python polling.py --raw-only
@@ -611,10 +611,10 @@ def main() -> None:
     #     session.close()
     #     log.info("Đã dừng.")
 
-    MAX_WORKERS = 5
+    MAX_WORKERS = 8
 
     try:
-        with ThreadPoolExecutor(max_workers=5) as executor:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
 
             if args.once:
                 # Chạy mỗi task 1 lần song song, đợi tất cả xong (result() sẽ ném lại exception nếu có)
