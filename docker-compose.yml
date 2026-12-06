@@ -1,0 +1,278 @@
+services:
+  # ---------------------------------------------------------------------------
+  # Kafka (KRaft, single node)
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:4.3.1
+    container_name: kafka
+    hostname: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft configuration
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      # Listeners
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # KRaft quorum
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+
+      # Single-node configuration
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false" # chỉ topic do kafka-init tạo mới tồn tại
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # Kafka topics bootstrap (tự động tạo topic, chạy 1 lần rồi thoát)
+  # ---------------------------------------------------------------------------
+  kafka-init:
+    image: apache/kafka:4.3.1
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVER: kafka:29092
+    volumes:
+      - ./create_topics.sh:/create_topics.sh:ro
+    entrypoint: [ "/bin/bash", "/create_topics.sh" ]
+    networks:
+      - kafka-docker_default
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # ClickHouse
+  # ---------------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: clickhouse
+    environment:
+      CLICKHOUSE_DB: bigdata
+      CLICKHOUSE_USER: ${CH_USER:-bigdata}
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "8123:8123" # HTTP (thư viện ghi dùng cổng này)
+      - "9000:9000" # native
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./serving/clickhouse/init:/docker-entrypoint-initdb.d:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: [ "CMD-SHELL", "wget -qO- http://localhost:8123/ping || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Serving Layer Bootstrap (Tự động áp DDL & nạp dữ liệu dim_station)
+  # ---------------------------------------------------------------------------
+  serving-init:
+    build:
+      context: .
+      dockerfile: serving/Dockerfile
+    container_name: serving-init
+    working_dir: /app
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app
+      CH_HOST: clickhouse
+      CH_PORT: 8123
+      CH_DB: bigdata
+      CH_USER: ${CH_USER:-bigdata}
+      CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+    volumes:
+      - .:/app
+    command: >
+      bash -c "
+        python -m serving.libs.ch_writer.ch_writer serving/clickhouse/init &&
+        python -m serving.boostrap.load_dim_station
+      "
+    networks:
+      - kafka-docker_default
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Spark speed layer
+  # ---------------------------------------------------------------------------
+  spark-speed:
+    build:
+      context: .
+      dockerfile: speed/Dockerfile
+    container_name: spark-speed
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      serving-init:
+        condition: service_completed_successfully
+    ports:
+      - "4040:4040"
+    environment:
+      PYTHONPATH: /app
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      CH_HOST: clickhouse
+      CH_PORT: 8123
+      CH_DB: bigdata
+      CH_USER: ${CH_USER:-bigdata}
+      CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+    command:
+      - python
+      - -m
+      - speed.jobs.job_a_console
+      - --kafka
+      - ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      - --checkpoint
+      - /checkpoints/job_a_console
+    volumes:
+      - .:/app
+      - spark_checkpoints:/checkpoints
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Grafana
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: grafana
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      serving-init:
+        condition: service_completed_successfully
+    environment:
+      GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
+      GF_SECURITY_ADMIN_USER: ${GF_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_PASSWORD:-admin}
+      CH_USER: ${CH_USER:-bigdata}
+      CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/my-dashboard.json
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Thiếu TELEGRAM_BOT_TOKEN trong .env}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?Thiếu TELEGRAM_CHAT_ID trong .env}
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./serving/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./serving/grafana/dashboards:/etc/grafana/dashboards
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.71
+    container_name: gbfs-seaweedfs
+    hostname: seaweedfs
+    # profiles: [ "seaweedfs" ]
+    ports:
+      - "8333:8333" # S3 API Endpoint thay thế (S3_ENDPOINT=http://localhost:8333)
+      - "9333:9333" # Master port
+      - "8080:8080" # Volume port
+    command: "server -s3 -s3.port=8333 -dir=/data"
+    volumes:
+      - seaweedfs_data:/data
+    restart: unless-stopped
+
+  spark-master:
+    image: apache/spark:3.5.1-scala2.12-java17-python3-ubuntu
+    container_name: gbfs-spark-master
+    hostname: spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8085:8080" # Spark Master Web UI
+      - "7077:7077" # Spark Master RPC
+    environment:
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+    volumes:
+      - ../:/opt/workspace
+    restart: unless-stopped
+
+  spark-worker:
+    image: apache/spark:3.5.1-scala2.12-java17-python3-ubuntu
+    container_name: gbfs-spark-worker
+    depends_on:
+      - spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+    volumes:
+      - ../:/opt/workspace
+    restart: unless-stopped
+
+  airflow:
+    image: apache/airflow:2.9.2-python3.11
+    container_name: gbfs-airflow
+    hostname: airflow
+    depends_on:
+      - seaweedfs
+    ports:
+      - "8088:8080" # Airflow Webserver UI
+    environment:
+      PYTHONPATH: /opt/workspace
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+    command: standalone
+    volumes:
+      - ../:/opt/workspace
+      - ./dags:/opt/airflow/dags
+      - airflow_data:/opt/airflow
+    restart: unless-stopped
+
+networks:
+  kafka-docker_default:
+    name: ${DOCKER_NETWORK:-kafka-docker_default}
+
+volumes:
+  kafka_data:
+  spark_checkpoints:
+    name: spark_checkpoints
+  clickhouse_data:
+  grafana_data:
+  minio_data:
+  seaweedfs_data:
+  airflow_data:

@@ -1,0 +1,239 @@
+"""Kiểm thử tự động cho Batch Layer (BAT-T2, BAT-T3, BAT-T4)."""
+import py_compile
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from batch.bronze_to_silver import process_dataset
+from batch.config import BatchConfig, KafkaConfig, S3Config, StorageLayout
+from batch.dags.daily_batch_dag import bronze_partition_exists
+from batch.data_quality import generate_daily_report
+from batch.kafka_to_bronze import BRONZE_SCHEMA, _extract_record, read_files
+from batch.storage import ensure_local_layout
+from common.envelope import (
+    DlqEnvelope,
+    StationInfoEnvelope,
+    StationStatusEnvelope,
+    WeatherEnvelope,
+)
+from common.schemas.station_info import StationInfo
+from common.schemas.station_status import StationStatus
+from common.schemas.weather import WeatherMessage
+
+
+def _make_local_cfg(tmp_dir: str) -> BatchConfig:
+    cfg = BatchConfig(
+        s3=S3Config(),
+        storage=StorageLayout(backend="local", local_root=Path(tmp_dir) / "data"),
+        kafka=KafkaConfig(),
+    )
+    ensure_local_layout(cfg)
+    return cfg
+
+
+def _status_envelope(
+    station_id: str = "st-1",
+    bikes: int = 10,
+    docks: int = 10,
+    ebikes: int = 2,
+    last_reported: datetime | None = None,
+    snapshot_ts: datetime | None = None,
+    ingest_ts: datetime | None = None,
+    fetched_at: datetime | None = None,
+) -> StationStatusEnvelope:
+    snap = snapshot_ts or datetime(2026, 11, 10, 15, 0, 0, tzinfo=timezone.utc)
+    ing = ingest_ts or snap
+    fetched = fetched_at or snap
+    payload = StationStatus(
+        system_id="citi-bike-nyc",
+        station_id=station_id,
+        snapshot_ts=snap,
+        last_reported=last_reported,
+        num_bikes_available=bikes,
+        num_docks_available=docks,
+        num_ebikes_available=ebikes,
+        is_installed=True,
+        is_renting=True,
+        is_returning=True,
+        source_version="2.3",
+        ingest_ts=ing,
+    )
+    return StationStatusEnvelope(
+        system_id="citi-bike-nyc",
+        source_version="2.3",
+        source_last_updated=snap,
+        source_ttl=60,
+        fetched_at=fetched,
+        payload=payload,
+    )
+
+
+def _info_envelope(station_id: str, name: str = "Test Station", capacity: int = 40, ts: datetime | None = None) -> StationInfoEnvelope:
+    upd = ts or datetime(2026, 11, 10, 15, 0, 0, tzinfo=timezone.utc)
+    payload = StationInfo(
+        system_id="citi-bike-nyc",
+        station_id=station_id,
+        name=name,
+        lat=40.75,
+        lon=-73.98,
+        capacity=capacity,
+        region_id="71",
+        source_version="2.3",
+        updated_at=upd,
+    )
+    return StationInfoEnvelope(
+        system_id="citi-bike-nyc",
+        source_version="2.3",
+        source_last_updated=upd,
+        source_ttl=3600,
+        fetched_at=upd,
+        payload=payload,
+    )
+
+
+def _weather_envelope(loc: str, ts: datetime) -> WeatherEnvelope:
+    msg = WeatherMessage(
+        location_id=loc,
+        latitude=40.71,
+        longitude=-74.01,
+        time=ts,
+        fetch_time=ts,
+        data_type="observed",
+        interval=900,
+        temperature_2m=12.5,
+        precipitation=0.0,
+        wind_speed_10m=4.2,
+    )
+    return WeatherEnvelope(
+        system_id=f"open-meteo:{loc}",
+        source_ttl=900,
+        fetched_at=ts,
+        payload=msg,
+    )
+
+
+def _write_bronze_envelopes(cfg: BatchConfig, dataset: str, envs: list, part_dt: datetime) -> None:
+    part_dir = (
+        cfg.storage.local_root
+        / cfg.storage.bronze_bucket
+        / dataset
+        / f"year={part_dt.year:04d}"
+        / f"month={part_dt.month:02d}"
+        / f"day={part_dt.day:02d}"
+        / f"hour={part_dt.hour:02d}"
+    )
+    part_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for env in envs:
+        raw = env.model_dump_json()
+        _, extracted = _extract_record(raw, key=env.key())
+        extracted.pop("part", None)
+        rows.append(extracted)
+    pq.write_table(pa.Table.from_pylist(rows, schema=BRONZE_SCHEMA), str(part_dir / "part-test.parquet"))
+
+
+class BatchPipelineTests(unittest.TestCase):
+    def test_kafka_to_bronze_skips_dlq_files_and_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_local_cfg(tmp)
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+
+            st_env = _status_envelope("st-1", last_reported=datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc))
+            dlq_env = DlqEnvelope.build(
+                original_data={"bad": 1},
+                original_topic="gbfs.station_status",
+                original_record_type="station_status",
+                system_id="citi-bike-nyc",
+                error=ValueError("invalid"),
+            )
+
+            (out_dir / "ingestion.dlq.citi-bike-nyc.jsonl").write_text(dlq_env.model_dump_json() + "\n", encoding="utf-8")
+            (out_dir / "gbfs.station_status.citi-bike-nyc.jsonl").write_text(
+                st_env.model_dump_json() + "\n" + dlq_env.model_dump_json() + "\n",
+                encoding="utf-8",
+            )
+
+            stats = read_files(cfg, [str(out_dir / "*.jsonl")])
+            self.assertEqual(stats.get("station_status"), 1)
+            self.assertNotIn("dlq", stats)
+
+    def test_bronze_to_silver_and_data_quality_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_local_cfg(tmp)
+            ts = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+            snap_stale = ts + timedelta(minutes=10)
+
+            st1_old = _status_envelope("st-1", bikes=5, docks=35, last_reported=ts, snapshot_ts=snap_stale, ingest_ts=ts)
+            st1_new = _status_envelope("st-1", bikes=6, docks=34, last_reported=ts, snapshot_ts=snap_stale, ingest_ts=ts + timedelta(seconds=5))
+            st2_null = _status_envelope("st-2", bikes=0, docks=0, last_reported=None, snapshot_ts=ts)
+            _write_bronze_envelopes(cfg, "station_status", [st1_old, st1_new, st2_null], ts)
+
+            _write_bronze_envelopes(cfg, "station_information", [_info_envelope("st-1"), _info_envelope("st-2")], ts)
+
+            _write_bronze_envelopes(
+                cfg,
+                "weather",
+                [_weather_envelope("nyc", ts), _weather_envelope("nyc", ts + timedelta(minutes=15))],
+                ts,
+            )
+
+            st_stats = process_dataset(cfg, "station_status", target_date=None)
+            process_dataset(cfg, "station_information", target_date="2026-11-10")
+            process_dataset(cfg, "weather", target_date="2026-11-10")
+
+            q_file = cfg.storage.local_root / cfg.storage.silver_bucket / "quarantine" / "station_status" / "date=2026-11-10" / "quarantine.parquet"
+            self.assertTrue(q_file.is_file())
+
+            self.assertEqual(st_stats["bronze_rows"], 3)
+            self.assertEqual(st_stats["valid_rows"], 2)
+            self.assertEqual(st_stats["quarantined_rows"], 1)
+            self.assertEqual(st_stats["duplicates_removed"], 1)
+            self.assertEqual(st_stats["silver_rows_written"], 1)
+
+            report = generate_daily_report(cfg, "2026-11-10")
+            self.assertEqual(report["overall_status"], "WARN")
+            dq_st = report["datasets"]["station_status"]
+            self.assertEqual(dq_st["bronze_rows"], 3)
+            self.assertEqual(dq_st["schema_valid_rows"], 2)
+            self.assertEqual(dq_st["quarantine_rows"], 1)
+            self.assertEqual(dq_st["duplicate_count"], 1)
+            self.assertEqual(dq_st["silver_rows"], 1)
+            self.assertAlmostEqual(dq_st["schema_valid_rate"], 0.6667, places=4)
+
+            sg = report["station_gaps"]
+            self.assertEqual(sg["expected_stations"], 2)
+            self.assertEqual(sg["reporting_stations"], 1)
+            self.assertEqual(sg["missing_stations_count"], 1)
+            self.assertAlmostEqual(sg["station_coverage_rate"], 0.5, places=4)
+            self.assertEqual(sg["observed_hours_utc"], [15])
+            self.assertEqual(len(sg["missing_hours_utc"]), 23)
+            self.assertEqual(sg["stale_stations_count"], 1)
+
+            wg_nyc = report["weather_gaps"]["nyc"]
+            self.assertEqual(wg_nyc["distinct_slots"], 2)
+            self.assertEqual(wg_nyc["missing_slots"], 94)
+
+            dq_dir = cfg.storage.local_root / cfg.storage.gold_bucket / "dq_reports" / "date=2026-11-10"
+            self.assertTrue((dq_dir / "report.json").is_file())
+            self.assertTrue((dq_dir / "summary.parquet").is_file())
+
+    def test_airflow_dag_compiles_and_sensor_callable(self) -> None:
+        dag_path = Path(__file__).resolve().parents[1] / "dags" / "daily_batch_dag.py"
+        py_compile.compile(str(dag_path), doraise=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_local_cfg(tmp)
+            self.assertFalse(bronze_partition_exists("2026-11-10", cfg=cfg))
+
+            ts = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+            _write_bronze_envelopes(cfg, "station_status", [_status_envelope("st-1", last_reported=ts)], ts)
+            self.assertTrue(bronze_partition_exists("2026-11-10", cfg=cfg))
+
+
+if __name__ == "__main__":
+    unittest.main()

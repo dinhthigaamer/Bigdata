@@ -5,3 +5,12 @@ __pycache__/
 docs/
 checkpoints/
 .pytest_cache/
+
+.env
+serving/clickhouse/.env
+
+**/data/
+**/logs/
+
+out_real/
+data/

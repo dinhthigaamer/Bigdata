@@ -1,0 +1,5 @@
+confluent-kafka>=2.3
+numpy>=1.26
+PyYAML>=6.0
+jsonschema>=4.18
+pytest>=8.0
