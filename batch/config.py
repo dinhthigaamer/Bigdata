@@ -27,9 +27,9 @@ SPARK_JARS_PACKAGES = ",".join([
 ])
 
 TOPIC_TO_DATASET: Dict[str, str] = {
-    "gbfs.station_status": "station_status",
-    "gbfs.station_information": "station_information",
-    "weather.open_meteo": "weather",
+    "station.status": "station_status",
+    "station.info": "station_information",
+    "weather": "weather",
 }
 
 DATASET_TO_TOPIC: Dict[str, str] = {v: k for k, v in TOPIC_TO_DATASET.items()}

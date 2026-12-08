@@ -54,7 +54,7 @@ services:
     environment:
       BOOTSTRAP_SERVER: kafka:29092
     volumes:
-      - ./create_topics.sh:/create_topics.sh:ro
+      - ./ingestion/create_topics.sh:/create_topics.sh:ro
     entrypoint: [ "/bin/bash", "/create_topics.sh" ]
     networks:
       - kafka-docker_default

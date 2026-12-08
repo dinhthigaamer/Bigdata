@@ -21,9 +21,9 @@ from batch.storage import ensure_local_layout, resolve_pyarrow_fs_and_path
 log = logging.getLogger("gbfs.batch.bronze")
 
 RECORD_TYPE_TO_TOPIC = {
-    "station_status": "gbfs.station_status",
-    "station_information": "gbfs.station_information",
-    "weather_message": "weather.open_meteo",
+    "station_status": "station.status",
+    "station_information": "station.info",
+    "weather_message": "weather",
 }
 
 BRONZE_SCHEMA = pa.schema([

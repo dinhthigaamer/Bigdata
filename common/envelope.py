@@ -138,7 +138,7 @@ class GbfsEnvelope(EnvelopeBase):
 
 class StationStatusEnvelope(GbfsEnvelope):
     topic: ClassVar[str] = "station.status"
-    record_type: Literal["station_status"] = "station.status"
+    record_type: Literal["station_status"] = "station_status"
     payload: StationStatus
 
 
