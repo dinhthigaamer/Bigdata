@@ -1,7 +1,10 @@
 """Spark Structured Streaming transformations for Layer 3 (Speed Layer)."""
+from typing import Union
+
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
+from speed.lib.config import VALID_WATERMARK_MODES
 from speed.lib.schemas import (
     ENVELOPE_MAJOR_VERSION,
     STATION_INFO_ENVELOPE_SCHEMA,
@@ -9,11 +12,14 @@ from speed.lib.schemas import (
     WEATHER_ENVELOPE_SCHEMA,
 )
 
-VALID_WATERMARK_MODES = ("last_reported", "snapshot_ts")
 
-
-def _parse_envelope_base(raw_df: DataFrame, schema, record_type: str) -> tuple[DataFrame, bool]:
+def _parse_envelope_base(
+    raw_df: DataFrame,
+    schema,
+    record_types: Union[str, tuple[str, ...]],
+) -> tuple[DataFrame, bool]:
     """Decode Kafka envelope JSON and filter by major schema_version and record_type."""
+    allowed_types = (record_types,) if isinstance(record_types, str) else tuple(record_types)
     select_exprs = [F.from_json(F.col("value").cast("string"), schema).alias("env")]
     has_kafka_meta = {"partition", "offset"}.issubset(raw_df.columns)
     if has_kafka_meta:
@@ -25,7 +31,7 @@ def _parse_envelope_base(raw_df: DataFrame, schema, record_type: str) -> tuple[D
     valid = raw_df.select(*select_exprs).filter(
         F.col("env").isNotNull()
         & (F.split(F.col("env.schema_version"), r"\.")[0] == F.lit(ENVELOPE_MAJOR_VERSION))
-        & (F.col("env.record_type") == F.lit(record_type))
+        & F.col("env.record_type").isin(*allowed_types)
     )
     return valid, has_kafka_meta
 
@@ -33,7 +39,7 @@ def _parse_envelope_base(raw_df: DataFrame, schema, record_type: str) -> tuple[D
 def parse_station_status_envelope(raw_df: DataFrame) -> DataFrame:
     """Parse Envelope-wrapped StationStatus JSON messages from Kafka into flat UTC columns."""
     valid, has_kafka_meta = _parse_envelope_base(
-        raw_df, STATION_STATUS_ENVELOPE_SCHEMA, "station_status"
+        raw_df, STATION_STATUS_ENVELOPE_SCHEMA, ("station_status", "station.status")
     )
     valid = valid.filter(F.col("env.payload.station_id").isNotNull())
 
@@ -44,7 +50,11 @@ def parse_station_status_envelope(raw_df: DataFrame) -> DataFrame:
         F.col("env.payload.station_id").alias("station_id"),
         F.to_timestamp(F.col("env.payload.snapshot_ts")).alias("snapshot_ts"),
         F.to_timestamp(F.col("env.payload.last_reported")).alias("last_reported"),
-        F.to_timestamp(F.col("env.payload.ingest_ts")).alias("ingest_ts"),
+        F.coalesce(
+            F.to_timestamp(F.col("env.payload.ingest_ts")),
+            F.to_timestamp(F.col("env.fetched_at")),
+            F.to_timestamp(F.col("env.payload.snapshot_ts")),
+        ).alias("ingest_ts"),
         F.to_timestamp(F.col("env.fetched_at")).alias("fetched_at"),
         F.col("env.payload.num_bikes_available").alias("num_bikes_available"),
         F.col("env.payload.num_bikes_disabled").alias("num_bikes_disabled"),
@@ -95,14 +105,14 @@ def dedup_and_watermark_station_status(
     return (
         with_event_ts
         .withWatermark("snapshot_ts", watermark_delay)
-        .dropDuplicatesWithinWatermark(["system_id", "station_id", "event_ts"])
+        .dropDuplicates(["system_id", "station_id", "snapshot_ts"])
     )
 
 
 def parse_station_info_envelope(raw_df: DataFrame) -> DataFrame:
     """Parse Envelope-wrapped StationInfo JSON messages from Kafka into flat UTC columns."""
     valid, has_kafka_meta = _parse_envelope_base(
-        raw_df, STATION_INFO_ENVELOPE_SCHEMA, "station_information"
+        raw_df, STATION_INFO_ENVELOPE_SCHEMA, ("station_information", "station.info")
     )
     valid = valid.filter(
         F.col("env.payload.station_id").isNotNull() & F.col("env.payload.name").isNotNull()
@@ -124,6 +134,10 @@ def parse_station_info_envelope(raw_df: DataFrame) -> DataFrame:
         F.col("env.payload.source_version").alias("source_version"),
         F.to_timestamp(F.col("env.payload.updated_at")).alias("updated_at"),
         F.to_timestamp(F.col("env.fetched_at")).alias("fetched_at"),
+        F.coalesce(
+            F.to_timestamp(F.col("env.fetched_at")),
+            F.to_timestamp(F.col("env.payload.updated_at")),
+        ).alias("ingest_ts"),
     ]
     if has_kafka_meta:
         cols.extend([F.col("kafka_partition"), F.col("kafka_offset")])
@@ -150,7 +164,7 @@ def dedup_and_watermark_station_info(
 def parse_weather_envelope(raw_df: DataFrame, observed_only: bool = True) -> DataFrame:
     """Parse Envelope-wrapped WeatherMessage JSON messages from Kafka into flat UTC columns."""
     valid, has_kafka_meta = _parse_envelope_base(
-        raw_df, WEATHER_ENVELOPE_SCHEMA, "weather_message"
+        raw_df, WEATHER_ENVELOPE_SCHEMA, ("weather_message", "weather")
     )
     valid = valid.filter(F.col("env.payload.location_id").isNotNull())
     if observed_only:
@@ -166,6 +180,10 @@ def parse_weather_envelope(raw_df: DataFrame, observed_only: bool = True) -> Dat
         F.to_timestamp(F.col("env.payload.time")).alias("observed_at"),
         F.to_timestamp(F.col("env.payload.fetch_time")).alias("fetch_time"),
         F.to_timestamp(F.col("env.fetched_at")).alias("fetched_at"),
+        F.coalesce(
+            F.to_timestamp(F.col("env.payload.fetch_time")),
+            F.to_timestamp(F.col("env.fetched_at")),
+        ).alias("ingest_ts"),
         F.col("env.payload.data_type").alias("data_type"),
         F.col("env.payload.source").alias("source"),
         F.col("env.payload.interval").alias("interval"),

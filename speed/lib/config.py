@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Optional, Union
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.yaml"
+VALID_WATERMARK_MODES = ("last_reported", "snapshot_ts")
 
 
 @dataclass
@@ -12,6 +13,7 @@ class StreamingConfig:
 
     watermark_delay: str = "10 minutes"
     trigger_interval: str = "5 seconds"
+    watermark_mode: str = "snapshot_ts"
 
 
 @dataclass
@@ -37,12 +39,27 @@ class AlertsConfig:
 
 
 @dataclass
+class StorageConfig:
+    """Sink, TTL, and ClickHouse/JSONL storage settings for Layer 3."""
+
+    sink: str = "both"
+    station_status_rt_ttl_hours: int = 48
+    clickhouse_host: str = "clickhouse"
+    clickhouse_port: int = 8123
+    clickhouse_db: str = "bigdata"
+    clickhouse_user: str = "bigdata"
+    clickhouse_password: str = "bigdata123"
+    jsonl_dir: str = "speed/logs"
+
+
+@dataclass
 class SpeedConfig:
     """Root configuration model matching speed/config.yaml."""
 
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
     delta: DeltaConfig = field(default_factory=DeltaConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -126,11 +143,13 @@ def load_config(path: Optional[Union[str, Path]] = None) -> SpeedConfig:
     s_raw = data.get("streaming") or {}
     d_raw = data.get("delta") or {}
     a_raw = data.get("alerts") or {}
+    st_raw = data.get("storage") or {}
 
     return SpeedConfig(
         streaming=StreamingConfig(
             watermark_delay=str(s_raw.get("watermark_delay", StreamingConfig.watermark_delay)),
             trigger_interval=str(s_raw.get("trigger_interval", StreamingConfig.trigger_interval)),
+            watermark_mode=str(s_raw.get("watermark_mode", StreamingConfig.watermark_mode)),
         ),
         delta=DeltaConfig(
             rebalance_threshold=int(d_raw.get("rebalance_threshold", DeltaConfig.rebalance_threshold)),
@@ -145,5 +164,21 @@ def load_config(path: Optional[Union[str, Path]] = None) -> SpeedConfig:
             low_battery_threshold=float(a_raw.get("low_battery_threshold", AlertsConfig.low_battery_threshold)),
             cooldown_seconds=int(a_raw.get("cooldown_seconds", AlertsConfig.cooldown_seconds)),
             log_path=str(a_raw.get("log_path", AlertsConfig.log_path)),
+        ),
+        storage=StorageConfig(
+            sink=str(st_raw.get("sink") or StorageConfig.sink),
+            station_status_rt_ttl_hours=int(
+                st_raw.get("station_status_rt_ttl_hours", StorageConfig.station_status_rt_ttl_hours)
+            ),
+            clickhouse_host=str(st_raw.get("clickhouse_host") or StorageConfig.clickhouse_host),
+            clickhouse_port=int(st_raw.get("clickhouse_port", StorageConfig.clickhouse_port)),
+            clickhouse_db=str(st_raw.get("clickhouse_db") or StorageConfig.clickhouse_db),
+            clickhouse_user=str(st_raw.get("clickhouse_user") or StorageConfig.clickhouse_user),
+            clickhouse_password=str(
+                st_raw.get("clickhouse_password")
+                if st_raw.get("clickhouse_password") is not None
+                else StorageConfig.clickhouse_password
+            ),
+            jsonl_dir=str(st_raw.get("jsonl_dir") or StorageConfig.jsonl_dir),
         ),
     )

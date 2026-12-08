@@ -37,6 +37,7 @@ class StationState:
     prev_is_renting: bool = True
     prev_is_returning: bool = True
     prev_event_ts: Optional[str] = None
+    prev_snapshot_ts: Optional[str] = None
     empty_streak: int = 0
     full_streak: int = 0
     active_alerts: dict[str, str] = field(default_factory=dict)
@@ -60,11 +61,41 @@ class StationState:
             prev_is_renting=bool(data.get("prev_is_renting", True)),
             prev_is_returning=bool(data.get("prev_is_returning", True)),
             prev_event_ts=data.get("prev_event_ts"),
+            prev_snapshot_ts=data.get("prev_snapshot_ts"),
             empty_streak=int(data.get("empty_streak", 0)),
             full_streak=int(data.get("full_streak", 0)),
             active_alerts=dict(data.get("active_alerts") or {}),
             last_alert_ts=data.get("last_alert_ts"),
         )
+
+
+@dataclass
+class StationStatusRtRecord:
+    """Per-cycle station status record matching bikeshare.station_status_rt (ML Module)."""
+
+    system_id: str
+    station_id: str
+    snapshot_ts: str
+    last_reported: Optional[str]
+    event_ts: str
+    ingest_ts: str
+    num_bikes_available: int
+    num_bikes_disabled: int
+    num_docks_available: int
+    num_docks_disabled: int
+    num_ebikes_available: Optional[int]
+    num_cargo_bikes: int
+    capacity: Optional[int]
+    is_installed: int
+    is_renting: int
+    is_returning: int
+    source_version: str
+    version: int
+    written_ts: Optional[str] = None
+    vehicle_types_available: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -84,6 +115,7 @@ class DeltaRecord:
     is_rebalance: int
     gap_seconds: int
     version: int
+    written_ts: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,9 +135,20 @@ class AlertRecord:
     updated_at: str
     details: str
     version: int
+    ingest_ts: Optional[str] = None
+    written_ts: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class StatusBatchResult:
+    """Combined outputs produced by processing one station_status micro-batch."""
+
+    status_rt: list[StationStatusRtRecord]
+    deltas: list[DeltaRecord]
+    alerts: list[AlertRecord]
 
 
 @dataclass
@@ -124,6 +167,9 @@ class StationInfoRecord:
     source_version: str
     updated_at: str
     version: int
+    ingest_ts: str = ""
+    written_ts: Optional[str] = None
+    extra: str = "{}"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -143,6 +189,9 @@ class StationInfoRecord:
             source_version=str(data.get("source_version", "")),
             updated_at=str(data["updated_at"]),
             version=int(data.get("version", 0)),
+            ingest_ts=str(data.get("ingest_ts") or data["updated_at"]),
+            written_ts=data.get("written_ts"),
+            extra=str(data.get("extra") or "{}"),
         )
 
 
@@ -166,6 +215,11 @@ class WeatherRecord:
     visibility: Optional[float]
     weather_code: Optional[int]
     version: int
+    ingest_ts: str = ""
+    written_ts: Optional[str] = None
+    data_type: str = "observed"
+    source: str = "open_meteo"
+    interval_seconds: int = 900
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -197,6 +251,11 @@ class WeatherRecord:
             visibility=float(data["visibility"]) if data.get("visibility") is not None else None,
             weather_code=int(data["weather_code"]) if data.get("weather_code") is not None else None,
             version=int(data.get("version", 0)),
+            ingest_ts=str(data.get("ingest_ts") or data["fetch_time"]),
+            written_ts=data.get("written_ts"),
+            data_type=str(data.get("data_type") or "observed"),
+            source=str(data.get("source") or "open_meteo"),
+            interval_seconds=int(data.get("interval_seconds", 900)),
         )
 
 
@@ -241,6 +300,24 @@ def _extract_cargo_bikes(vehicle_types: Any) -> int:
         if vt_id is not None and str(vt_id) in CARGO_VEHICLE_TYPE_IDS:
             total += int(count or 0)
     return total
+
+
+def _extract_vehicle_types_map(vehicle_types: Any) -> dict[str, int]:
+    """Convert GBFS vehicle_types_available list into ClickHouse Map(String, UInt16)."""
+    if not vehicle_types:
+        return {}
+    out: dict[str, int] = {}
+    for item in vehicle_types:
+        if isinstance(item, dict):
+            vt_id = item.get("vehicle_type_id")
+            count = item.get("count", 0)
+        else:
+            vt_id = getattr(item, "vehicle_type_id", None)
+            count = getattr(item, "count", 0)
+        if vt_id is not None:
+            key = str(vt_id)
+            out[key] = min(65535, out.get(key, 0) + max(0, int(count or 0)))
+    return out
 
 
 def _extract_battery_pct(extra: Any) -> Optional[float]:
@@ -404,9 +481,13 @@ def _make_alert_record(
     consecutive_cycles: Optional[int] = None,
     gap_seconds: Optional[int] = None,
     battery_pct: Optional[float] = None,
+    ingest_ts: Optional[datetime] = None,
+    metric_value: float = 0.0,
+    threshold: float = 0.0,
 ) -> AlertRecord:
-    """Construct an AlertRecord matching bikeshare.rt_station_alert with Telegram HTML details."""
+    """Construct an AlertRecord matching bikeshare/bigdata alert schemas with Telegram HTML."""
     event_iso = _format_iso(event_ts)
+    ingest_iso = _format_iso(ingest_ts or event_ts)
     details_obj = {
         "station_name": station_name,
         "bikes_available": bikes,
@@ -415,6 +496,8 @@ def _make_alert_record(
         "consecutive_cycles": consecutive_cycles,
         "gap_seconds": gap_seconds,
         "battery_pct": battery_pct,
+        "metric_value": float(metric_value),
+        "threshold": float(threshold),
         "message": message,
         "telegram_html": build_telegram_html(
             system_id=system_id,
@@ -443,6 +526,7 @@ def _make_alert_record(
         updated_at=event_iso,
         details=json.dumps(details_obj, ensure_ascii=False),
         version=int(event_ts.timestamp() * 1000),
+        ingest_ts=ingest_iso,
     )
 
 
@@ -461,6 +545,8 @@ def _evaluate_station_alerts(
     extra: dict[str, Any],
     alerts_cfg: AlertsConfig,
     station_name: Optional[str] = None,
+    ingest_ts: Optional[datetime] = None,
+    use_snapshot_alert_ts: bool = False,
 ) -> list[AlertRecord]:
     """Update station alert streaks/flags, emit resolved events, and enforce per-station cooldown."""
     emitted: list[AlertRecord] = []
@@ -468,8 +554,6 @@ def _evaluate_station_alerts(
         state.empty_streak = 0
         state.full_streak = 0
         return emitted
-
-    event_iso = _format_iso(event_ts)
 
     # 1. EMPTY (bikes <= empty_threshold for consecutive_cycles)
     if is_renting and bikes <= alerts_cfg.empty_threshold:
@@ -491,6 +575,13 @@ def _evaluate_station_alerts(
     else:
         disconnected_gap = max(0, int((snapshot_ts - last_reported).total_seconds()))
         is_disconnected = disconnected_gap > alerts_cfg.disconnected_seconds
+
+    alert_event_ts = (
+        max(event_ts, snapshot_ts)
+        if (is_disconnected or use_snapshot_alert_ts)
+        else event_ts
+    )
+    event_iso = _format_iso(alert_event_ts)
 
     # 4. LOW_BATTERY (battery_pct <= threshold, low_battery flag, or non-charging station e-bike depletion)
     battery_pct = _extract_battery_pct(extra)
@@ -523,6 +614,8 @@ def _evaluate_station_alerts(
                 "gap_seconds": disconnected_gap,
                 "consecutive_cycles": None,
                 "battery_pct": None,
+                "metric_value": float(disconnected_gap or 0),
+                "threshold": float(alerts_cfg.disconnected_seconds),
             },
         ),
         "EMPTY": (
@@ -536,6 +629,8 @@ def _evaluate_station_alerts(
                 "gap_seconds": None,
                 "consecutive_cycles": state.empty_streak,
                 "battery_pct": None,
+                "metric_value": float(bikes),
+                "threshold": float(alerts_cfg.empty_threshold),
             },
         ),
         "FULL": (
@@ -549,6 +644,8 @@ def _evaluate_station_alerts(
                 "gap_seconds": None,
                 "consecutive_cycles": state.full_streak,
                 "battery_pct": None,
+                "metric_value": float(docks),
+                "threshold": float(alerts_cfg.full_threshold),
             },
         ),
         "LOW_BATTERY": (
@@ -563,6 +660,10 @@ def _evaluate_station_alerts(
                 "gap_seconds": None,
                 "consecutive_cycles": None,
                 "battery_pct": battery_pct,
+                "metric_value": float(
+                    battery_pct if battery_pct is not None else (ebikes or 0)
+                ),
+                "threshold": float(alerts_cfg.low_battery_threshold),
             },
         ),
     }
@@ -585,7 +686,7 @@ def _evaluate_station_alerts(
                     severity=severity,
                     is_active=0,
                     started_at=started_at,
-                    event_ts=event_ts,
+                    event_ts=alert_event_ts,
                     bikes=bikes,
                     docks=docks,
                     ebikes=ebikes,
@@ -594,6 +695,9 @@ def _evaluate_station_alerts(
                     consecutive_cycles=meta["consecutive_cycles"],
                     gap_seconds=meta["gap_seconds"],
                     battery_pct=meta["battery_pct"],
+                    ingest_ts=ingest_ts,
+                    metric_value=meta["metric_value"],
+                    threshold=meta["threshold"],
                 )
             )
 
@@ -606,7 +710,7 @@ def _evaluate_station_alerts(
         last_dt = _parse_dt(state.last_alert_ts)
         cooldown_elapsed = (
             last_dt is None
-            or (event_ts - last_dt).total_seconds() >= alerts_cfg.cooldown_seconds
+            or (alert_event_ts - last_dt).total_seconds() >= alerts_cfg.cooldown_seconds
         )
         if not cooldown_elapsed:
             continue
@@ -623,7 +727,7 @@ def _evaluate_station_alerts(
                 severity=severity,
                 is_active=1,
                 started_at=started_at,
-                event_ts=event_ts,
+                event_ts=alert_event_ts,
                 bikes=bikes,
                 docks=docks,
                 ebikes=ebikes,
@@ -632,6 +736,9 @@ def _evaluate_station_alerts(
                 consecutive_cycles=meta["consecutive_cycles"],
                 gap_seconds=meta["gap_seconds"],
                 battery_pct=meta["battery_pct"],
+                ingest_ts=ingest_ts,
+                metric_value=meta["metric_value"],
+                threshold=meta["threshold"],
             )
         )
 
@@ -709,9 +816,12 @@ class StatefulStationProcessor:
         """Append emitted alert records as ClickHouse/Grafana/Telegram JSON lines."""
         if not alerts or self.alerts_log_path is None:
             return
+        now_iso = _format_iso(datetime.now(timezone.utc))
         self.alerts_log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.alerts_log_path, "a", encoding="utf-8") as f:
             for alert in alerts:
+                if alert.written_ts is None:
+                    alert.written_ts = now_iso
                 f.write(json.dumps(alert.to_dict(), ensure_ascii=False) + "\n")
 
     def process_station_info_batch(
@@ -744,6 +854,11 @@ class StatefulStationProcessor:
                     if existing_dt is not None and updated_dt < existing_dt:
                         continue
 
+                ingest_dt = (
+                    _parse_dt(row.get("ingest_ts"))
+                    or _parse_dt(row.get("fetched_at"))
+                    or updated_dt
+                )
                 rec = StationInfoRecord(
                     system_id=system_id,
                     station_id=station_id,
@@ -757,6 +872,8 @@ class StatefulStationProcessor:
                     source_version=str(row.get("source_version") or ""),
                     updated_at=_format_iso(updated_dt),
                     version=int(updated_dt.timestamp() * 1000),
+                    ingest_ts=_format_iso(ingest_dt),
+                    extra=json.dumps(row.get("extra") or {}, ensure_ascii=False),
                 )
                 self.station_info[key] = rec
                 updated_map[key] = rec
@@ -776,7 +893,7 @@ class StatefulStationProcessor:
             if batch_id is not None and self.last_weather_batch_id == batch_id:
                 return []
 
-            normalized: list[tuple[str, datetime, dict[str, Any]]] = []
+            normalized: list[tuple[str, datetime, datetime, dict[str, Any]]] = []
             for row in rows:
                 data_type = row.get("data_type")
                 if data_type is not None and str(data_type) != "observed":
@@ -785,22 +902,29 @@ class StatefulStationProcessor:
                 observed_dt = _parse_dt(row.get("observed_at")) or _parse_dt(row.get("time"))
                 if not location_id or observed_dt is None:
                     continue
-                normalized.append((location_id, observed_dt, row))
-
-            normalized.sort(key=lambda item: (item[0], item[1]))
-            updated_map: dict[str, WeatherRecord] = {}
-            for location_id, observed_dt, row in normalized:
-                existing = self.weather_latest.get(location_id)
-                if existing is not None:
-                    existing_dt = _parse_dt(existing.observed_at)
-                    if existing_dt is not None and observed_dt < existing_dt:
-                        continue
-
                 fetch_dt = (
                     _parse_dt(row.get("fetch_time"))
                     or _parse_dt(row.get("fetched_at"))
                     or observed_dt
                 )
+                normalized.append((location_id, observed_dt, fetch_dt, row))
+
+            normalized.sort(key=lambda item: (item[0], item[1], item[2]))
+            updated_map: dict[str, WeatherRecord] = {}
+            for location_id, observed_dt, fetch_dt, row in normalized:
+                existing = self.weather_latest.get(location_id)
+                if existing is not None:
+                    existing_dt = _parse_dt(existing.observed_at)
+                    if existing_dt is not None and observed_dt < existing_dt:
+                        continue
+                    if existing_dt is not None and observed_dt == existing_dt:
+                        existing_fetch = _parse_dt(existing.fetch_time)
+                        if existing_fetch is not None and fetch_dt < existing_fetch:
+                            continue
+
+                ingest_dt = _parse_dt(row.get("ingest_ts")) or fetch_dt
+                # Encode (observed_at, fetch_time) so multiple observed points from one poll remain monotonic
+                version = (int(observed_dt.timestamp()) << 32) | (int(fetch_dt.timestamp()) & 0xFFFFFFFF)
                 rec = WeatherRecord(
                     location_id=location_id,
                     latitude=float(row.get("latitude") or 0.0),
@@ -833,7 +957,11 @@ class StatefulStationProcessor:
                     ),
                     visibility=float(row["visibility"]) if row.get("visibility") is not None else None,
                     weather_code=int(row["weather_code"]) if row.get("weather_code") is not None else None,
-                    version=int(fetch_dt.timestamp() * 1000),
+                    version=version,
+                    ingest_ts=_format_iso(ingest_dt),
+                    data_type=str(row.get("data_type") or "observed"),
+                    source=str(row.get("source") or "open_meteo"),
+                    interval_seconds=int(row.get("interval") or row.get("interval_seconds") or 900),
                 )
                 self.weather_latest[location_id] = rec
                 updated_map[location_id] = rec
@@ -843,24 +971,33 @@ class StatefulStationProcessor:
             self._save_state_unlocked()
             return list(updated_map.values())
 
+    def process_status_batch(
+        self,
+        rows: list[dict[str, Any]],
+        batch_id: Optional[int] = None,
+    ) -> StatusBatchResult:
+        """Process one micro-batch of deduplicated station_status rows (including status_rt)."""
+        with self._lock:
+            return self._process_status_batch_unlocked(rows, batch_id=batch_id)
+
     def process_batch(
         self,
         rows: list[dict[str, Any]],
         batch_id: Optional[int] = None,
     ) -> tuple[list[DeltaRecord], list[AlertRecord]]:
-        """Process one micro-batch of deduplicated station_status rows."""
-        with self._lock:
-            return self._process_status_batch_unlocked(rows, batch_id=batch_id)
+        """Backward-compatible wrapper returning (deltas, alerts)."""
+        res = self.process_status_batch(rows, batch_id=batch_id)
+        return res.deltas, res.alerts
 
     def _process_status_batch_unlocked(
         self,
         rows: list[dict[str, Any]],
         batch_id: Optional[int] = None,
-    ) -> tuple[list[DeltaRecord], list[AlertRecord]]:
+    ) -> StatusBatchResult:
         if batch_id is not None and self.last_batch_id == batch_id:
-            return [], []
+            return StatusBatchResult([], [], [])
 
-        normalized: list[tuple[str, str, datetime, dict[str, Any]]] = []
+        normalized: list[tuple[str, str, datetime, datetime, dict[str, Any]]] = []
         for row in rows:
             system_id = str(row.get("system_id") or "")
             station_id = str(row.get("station_id") or "")
@@ -869,16 +1006,19 @@ class StatefulStationProcessor:
             event_ts = _parse_dt(row.get("event_ts")) or last_reported or snapshot_ts
             if not system_id or not station_id or event_ts is None:
                 continue
-            normalized.append((system_id, station_id, event_ts, row))
+            snap_ts = snapshot_ts or event_ts
+            normalized.append((system_id, station_id, event_ts, snap_ts, row))
 
-        normalized.sort(key=lambda item: (item[0], item[1], item[2]))
+        normalized.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
+        status_rt: list[StationStatusRtRecord] = []
         deltas: list[DeltaRecord] = []
         alerts: list[AlertRecord] = []
         seen_keys: set[tuple[str, str]] = set()
         batch_max_event_ts: Optional[datetime] = None
+        batch_max_ingest_ts: Optional[datetime] = None
 
-        for system_id, station_id, event_ts, row in normalized:
+        for system_id, station_id, event_ts, snapshot_ts, row in normalized:
             key = (system_id, station_id)
             seen_keys.add(key)
             if batch_max_event_ts is None or event_ts > batch_max_event_ts:
@@ -890,12 +1030,24 @@ class StatefulStationProcessor:
                 self.states[key] = state
 
             prev_dt = _parse_dt(state.prev_event_ts)
-            if prev_dt is not None and event_ts <= prev_dt:
-                continue
+            prev_snap_dt = _parse_dt(state.prev_snapshot_ts)
+            same_event_newer_snapshot = False
+            if prev_dt is not None:
+                if event_ts < prev_dt:
+                    continue
+                if event_ts == prev_dt:
+                    if prev_snap_dt is None or snapshot_ts <= prev_snap_dt:
+                        continue
+                    same_event_newer_snapshot = True
 
-            snapshot_ts = _parse_dt(row.get("snapshot_ts")) or event_ts
             last_reported = _parse_dt(row.get("last_reported"))
-            ingest_ts = _parse_dt(row.get("ingest_ts")) or snapshot_ts
+            ingest_ts = (
+                _parse_dt(row.get("ingest_ts"))
+                or _parse_dt(row.get("fetched_at"))
+                or snapshot_ts
+            )
+            if batch_max_ingest_ts is None or ingest_ts > batch_max_ingest_ts:
+                batch_max_ingest_ts = ingest_ts
 
             bikes = int(row.get("num_bikes_available") or 0)
             disabled = int(row.get("num_bikes_disabled") or 0)
@@ -903,7 +1055,9 @@ class StatefulStationProcessor:
             docks_disabled = int(row.get("num_docks_disabled") or 0)
             raw_ebikes = row.get("num_ebikes_available")
             ebikes = int(raw_ebikes) if raw_ebikes is not None else None
-            cargo_bikes = _extract_cargo_bikes(row.get("vehicle_types_available"))
+            vt_raw = row.get("vehicle_types_available")
+            cargo_bikes = _extract_cargo_bikes(vt_raw)
+            vt_map = _extract_vehicle_types_map(vt_raw)
             is_installed = bool(row.get("is_installed", True))
             is_renting = bool(row.get("is_renting", True))
             is_returning = bool(row.get("is_returning", True))
@@ -913,6 +1067,35 @@ class StatefulStationProcessor:
             if "is_charging" not in extra and info is not None:
                 extra["is_charging"] = "true" if info.is_charging else "false"
             curr_cap = bikes + disabled + docks + docks_disabled
+            capacity = (
+                info.capacity
+                if (info is not None and info.capacity is not None)
+                else (curr_cap if curr_cap > 0 else None)
+            )
+
+            status_rt.append(
+                StationStatusRtRecord(
+                    system_id=system_id,
+                    station_id=station_id,
+                    snapshot_ts=_format_iso(snapshot_ts),
+                    last_reported=_format_iso(last_reported) if last_reported is not None else None,
+                    event_ts=_format_iso(event_ts),
+                    ingest_ts=_format_iso(ingest_ts),
+                    num_bikes_available=bikes,
+                    num_bikes_disabled=disabled,
+                    num_docks_available=docks,
+                    num_docks_disabled=docks_disabled,
+                    num_ebikes_available=ebikes,
+                    num_cargo_bikes=cargo_bikes,
+                    capacity=capacity,
+                    is_installed=1 if is_installed else 0,
+                    is_renting=1 if is_renting else 0,
+                    is_returning=1 if is_returning else 0,
+                    source_version=str(row.get("source_version") or ""),
+                    version=int(ingest_ts.timestamp() * 1000),
+                    vehicle_types_available=vt_map,
+                )
+            )
 
             delta_rec = _compute_delta_record(
                 state=state,
@@ -946,6 +1129,8 @@ class StatefulStationProcessor:
                 extra=extra,
                 alerts_cfg=self.config.alerts,
                 station_name=station_name,
+                ingest_ts=ingest_ts,
+                use_snapshot_alert_ts=same_event_newer_snapshot,
             )
             alerts.extend(row_alerts)
 
@@ -959,6 +1144,7 @@ class StatefulStationProcessor:
             state.prev_is_renting = is_renting
             state.prev_is_returning = is_returning
             state.prev_event_ts = _format_iso(event_ts)
+            state.prev_snapshot_ts = _format_iso(snapshot_ts)
 
         # Batch-level scan for stations already in state that stopped sending updates (> disconnected_seconds)
         if batch_max_event_ts is not None:
@@ -1003,6 +1189,9 @@ class StatefulStationProcessor:
                         message=msg,
                         station_name=station_name,
                         gap_seconds=gap_seconds,
+                        ingest_ts=batch_max_ingest_ts or batch_max_event_ts,
+                        metric_value=float(gap_seconds),
+                        threshold=float(self.config.alerts.disconnected_seconds),
                     )
                 )
 
@@ -1010,4 +1199,4 @@ class StatefulStationProcessor:
         if batch_id is not None:
             self.last_batch_id = batch_id
         self._save_state_unlocked()
-        return deltas, alerts
+        return StatusBatchResult(status_rt=status_rt, deltas=deltas, alerts=alerts)

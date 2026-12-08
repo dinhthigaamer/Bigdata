@@ -1,6 +1,7 @@
 streaming:
   watermark_delay: "10 minutes"      # Ngưỡng watermark chặn dữ liệu trễ
   trigger_interval: "5 seconds"      # Chu kỳ chạy micro-batch của Spark
+  watermark_mode: "snapshot_ts"      # Dùng snapshot_ts cho live GBFS polling (trạm ít đổi vẫn đi qua)
 
 delta:
   rebalance_threshold: 15            # |ΔBikes| > 15 xe -> đánh dấu xe tải điều phối
@@ -15,3 +16,13 @@ alerts:
   low_battery_threshold: 20          # Pin yếu: <= 20% (hoặc hết e-bike ở trạm không sạc)
   cooldown_seconds: 900              # Cooldown: 15 phút (900 giây) mỗi trạm
   log_path: "speed/logs/alerts_log.jsonl"
+
+storage:
+  sink: "both"                       # console | jsonl | clickhouse | both
+  station_status_rt_ttl_hours: 48    # TTL ngắn (giờ) cho station_status_rt phục vụ ML Module
+  clickhouse_host: "clickhouse"
+  clickhouse_port: 8123
+  clickhouse_db: "bigdata"
+  clickhouse_user: "bigdata"
+  clickhouse_password: "bigdata123"
+  jsonl_dir: "speed/logs"            # Thư mục lưu JSONL cục bộ khi bật sink jsonl
