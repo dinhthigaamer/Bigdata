@@ -1,4 +1,30 @@
 services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: clickhouse_speed
+    hostname: clickhouse
+    profiles: ["clickhouse"]
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_DB: bigdata
+      CLICKHOUSE_USER: ${CH_USER:-bigdata}
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ../serving/clickhouse/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
   spark-speed:
     build:
       context: ..
@@ -9,6 +35,12 @@ services:
     environment:
       PYTHONPATH: /app
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      CH_HOST: ${CH_HOST:-clickhouse}
+      CH_PORT: ${CH_PORT:-8123}
+      CH_DB: ${CH_DB:-bigdata}
+      CH_USER: ${CH_USER:-bigdata}
+      CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      SPEED_SINK: ${SPEED_SINK:-both}
     command:
       - python
       - -m
@@ -33,3 +65,5 @@ networks:
 volumes:
   spark_checkpoints:
     name: spark_checkpoints
+  clickhouse_data:
+    name: clickhouse_data

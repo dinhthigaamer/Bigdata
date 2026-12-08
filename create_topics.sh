@@ -37,6 +37,23 @@ create_topic weather 3 \
 create_topic dlq 1 \
   --config retention.ms=$MONTH --config cleanup.policy=delete
 
+# Envelope v1.0 topics dùng bởi ingestion/polling.py trên nhánh main
+create_topic gbfs.station_status 6 \
+  --config retention.ms=$WEEK --config cleanup.policy=delete
+
+create_topic gbfs.station_information 3 \
+  --config cleanup.policy=compact --config min.cleanable.dirty.ratio=0.1 \
+  --config segment.ms=$DAY
+
+create_topic weather.open_meteo 3 \
+  --config retention.ms=$WEEK --config cleanup.policy=delete
+
+create_topic ingestion.dlq 1 \
+  --config retention.ms=$MONTH --config cleanup.policy=delete
+
+create_topic raw.http_response 3 \
+  --config retention.ms=$WEEK --config cleanup.policy=delete
+
 echo ">> Danh sách topics:"
 "$KT" --bootstrap-server "$BS" --list
 echo ">> Hoàn tất."
