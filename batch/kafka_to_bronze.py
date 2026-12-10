@@ -10,7 +10,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
-
+import os
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
@@ -19,6 +19,10 @@ from batch.config import ALL_TOPICS, TOPIC_TO_DATASET, BatchConfig, load_config
 from batch.storage import ensure_local_layout, resolve_pyarrow_fs_and_path
 
 log = logging.getLogger("gbfs.batch.bronze")
+
+# Thiết lập mặc định để bật tính năng kiểm tra checksum khi đọc/ghi S3 (AWS SDK)
+os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
 
 RECORD_TYPE_TO_TOPIC = {
     "station_status": "station.status",
@@ -38,7 +42,7 @@ BRONZE_SCHEMA = pa.schema([
 ])
 
 
-def _extract_record(raw: str, default_topic: str = "gbfs.station_status", key: Optional[str] = None) -> tuple[Optional[str], dict]:
+def _extract_record(raw: str, default_topic: str = "station.status", key: Optional[str] = None) -> tuple[Optional[str], dict]:
     """Trích metadata envelope để chia phân vùng ngày/giờ, giữ nguyên `raw_envelope`."""
     now = datetime.now(timezone.utc)
     obj = {}
@@ -105,7 +109,7 @@ def read_files(cfg: BatchConfig, patterns: List[str]) -> Dict[str, int]:
         if path.name.startswith("ingestion.dlq"):
             log.info("[Bronze] Bỏ qua file DLQ: %s", path)
             continue
-        default_topic = next((t for t in ALL_TOPICS if path.name.startswith(t)), "gbfs.station_status")
+        default_topic = next((t for t in ALL_TOPICS if path.name.startswith(t)), "station.status")
         with open(path, encoding="utf-8") as f:
             for line in f:
                 if line.strip():
@@ -180,6 +184,7 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = load_config()
+     
     ensure_local_layout(cfg)
 
     if args.file:

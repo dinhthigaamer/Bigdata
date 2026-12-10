@@ -190,18 +190,23 @@ services:
       - kafka-docker_default
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------------
+  # SeaweedFS (S3-compatible object storage, thay thế MinIO)
+  # ---------------------------------------------------------------------------
   seaweedfs:
     image: chrislusf/seaweedfs:3.71
     container_name: gbfs-seaweedfs
     hostname: seaweedfs
-    # profiles: [ "seaweedfs" ]
     ports:
-      - "8333:8333" # S3 API Endpoint thay thế (S3_ENDPOINT=http://localhost:8333)
+      - "8333:8333" # S3 API (S3_ENDPOINT=http://localhost:8333 khi chạy từ máy host)
       - "9333:9333" # Master port
       - "8080:8080" # Volume port
-    command: "server -s3 -s3.port=8333 -dir=/data"
+    command: "server -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -dir=/data"
     volumes:
       - seaweedfs_data:/data
+      - ./batch/s3.json:/etc/seaweedfs/s3.json:ro
+    networks:
+      - kafka-docker_default
     restart: unless-stopped
 
   spark-master:
@@ -209,17 +214,21 @@ services:
     container_name: gbfs-spark-master
     hostname: spark-master
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    depends_on:
+      - seaweedfs
     ports:
       - "8085:8080" # Spark Master Web UI
       - "7077:7077" # Spark Master RPC
     environment:
-      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
     volumes:
       - ../:/opt/workspace
+    networks:
+      - kafka-docker_default
     restart: unless-stopped
 
   spark-worker:
@@ -227,17 +236,20 @@ services:
     container_name: gbfs-spark-worker
     depends_on:
       - spark-master
+      - seaweedfs
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     environment:
       SPARK_WORKER_CORES: 2
       SPARK_WORKER_MEMORY: 2g
-      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
     volumes:
       - ../:/opt/workspace
+    networks:
+      - kafka-docker_default
     restart: unless-stopped
 
   airflow:
@@ -247,20 +259,26 @@ services:
     depends_on:
       - seaweedfs
     ports:
-      - "8088:8080" # Airflow Webserver UI
+      - "8088:8080"
     environment:
       PYTHONPATH: /opt/workspace
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/workspace/batch/dags
       AIRFLOW__CORE__EXECUTOR: SequentialExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+      _PIP_ADDITIONAL_REQUIREMENTS: "pyarrow s3fs python-dotenv"
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+      # KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      # TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      # TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
     command: standalone
     volumes:
-      - ../:/opt/workspace
-      - ./dags:/opt/airflow/dags
+      - ./:/opt/workspace
       - airflow_data:/opt/airflow
+    networks:
+      - kafka-docker_default
     restart: unless-stopped
 
 networks:
@@ -273,6 +291,5 @@ volumes:
     name: spark_checkpoints
   clickhouse_data:
   grafana_data:
-  minio_data:
   seaweedfs_data:
   airflow_data:

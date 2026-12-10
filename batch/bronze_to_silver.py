@@ -29,6 +29,9 @@ DEDUP_KEYS = {
     "weather": (["location_id", "time"], "fetch_time"),
 }
 
+# File parquet hợp lệ tối thiểu: "PAR1" + footer + "PAR1" (> 12 bytes)
+MIN_PARQUET_SIZE = 12
+
 
 def _quarantine_date(fetched_at: Optional[str], fallback: str) -> str:
     if fetched_at:
@@ -39,6 +42,24 @@ def _quarantine_date(fetched_at: Optional[str], fallback: str) -> str:
         except ValueError:
             pass
     return fallback
+
+
+def _read_bronze_file(fs: pafs.FileSystem, fpath: str) -> Optional[List[dict]]:
+    """Đọc 1 file Bronze Parquet. Trả về None nếu file hỏng/rỗng/không đọc được."""
+    try:
+        info = fs.get_file_info(fpath)
+        if info.size is not None and info.size < MIN_PARQUET_SIZE:
+            log.error("File parquet rỗng/quá nhỏ (%s bytes), bỏ qua: %s", info.size, fpath)
+            return None
+    except Exception as e:  # không lấy được metadata thì vẫn thử đọc
+        log.debug("Không lấy được metadata của %s: %s", fpath, e)
+
+    try:
+        return pq.read_table(fpath, filesystem=fs).to_pylist()
+    except (pa.ArrowException, OSError) as e:
+        # ArrowInvalid (thiếu footer/magic bytes), lỗi I/O, lỗi kết nối S3...
+        log.error("File parquet hỏng/không đọc được, bỏ qua: %s (%s)", fpath, str(e).splitlines()[0][:200])
+        return None
 
 
 def _parse_to_silver_row(dataset: str, raw_envelope: str) -> dict:
@@ -82,13 +103,20 @@ def process_dataset(cfg: BatchConfig, dataset: str, target_date: Optional[str] =
 
     valid_rows: List[dict] = []
     quarantine_rows: List[dict] = []
+    corrupt_files: List[str] = []
     errors: Counter = Counter()
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
     bronze_count = 0
 
     for fpath in files:
-        for r in pq.read_table(fpath, filesystem=fs).to_pylist():
+        rows = _read_bronze_file(fs, fpath)
+        if rows is None:
+            corrupt_files.append(fpath)
+            errors["corrupt_parquet_file"] += 1
+            continue
+
+        for r in rows:
             bronze_count += 1
             raw = r.get("raw_envelope") or ""
             try:
@@ -96,7 +124,7 @@ def process_dataset(cfg: BatchConfig, dataset: str, target_date: Optional[str] =
                 if not target_date or clean["event_date"] == target_date:
                     valid_rows.append(clean)
             except Exception as e:
-                reason = str(e).splitlines()[0][:120]
+                reason = (str(e).splitlines() or [type(e).__name__])[0][:120]
                 errors[reason] += 1
                 quarantine_rows.append({
                     "dataset": dataset,
@@ -107,6 +135,10 @@ def process_dataset(cfg: BatchConfig, dataset: str, target_date: Optional[str] =
                     "quarantined_at": now_utc,
                     "event_date": target_date or _quarantine_date(r.get("fetched_at"), today_str),
                 })
+
+    if corrupt_files:
+        log.warning("[%s] %d/%d file bronze bị hỏng và đã bị bỏ qua: %s",
+                    dataset, len(corrupt_files), len(files), corrupt_files)
 
     if quarantine_rows:
         q_fs, q_root = resolve_pyarrow_fs_and_path(cfg, "silver", "quarantine", dataset)
@@ -138,11 +170,14 @@ def process_dataset(cfg: BatchConfig, dataset: str, target_date: Optional[str] =
             pq.write_table(out_table, f"{part_dir}/data.parquet", filesystem=s_fs, compression="snappy")
 
     log.info(
-        "[%s] bronze=%d | valid=%d | quarantine=%d | dedup_removed=%d | silver=%d",
-        dataset, bronze_count, len(valid_rows), len(quarantine_rows), dedup_removed, silver_written,
+        "[%s] files=%d | corrupt_files=%d | bronze=%d | valid=%d | quarantine=%d | dedup_removed=%d | silver=%d",
+        dataset, len(files), len(corrupt_files), bronze_count, len(valid_rows),
+        len(quarantine_rows), dedup_removed, silver_written,
     )
     return {
         "dataset": dataset,
+        "bronze_files": len(files),
+        "corrupt_files": corrupt_files,
         "bronze_rows": bronze_count,
         "valid_rows": len(valid_rows),
         "quarantined_rows": len(quarantine_rows),
@@ -165,6 +200,10 @@ def main() -> None:
     datasets = list(ALL_DATASETS) if args.dataset == "all" else [args.dataset]
     stats = [process_dataset(cfg, ds, target_date=args.date) for ds in datasets]
     print("\nTổng kết bronze_to_silver:", json.dumps(stats, indent=2, ensure_ascii=False))
+
+    total_corrupt = sum(len(s["corrupt_files"]) for s in stats)
+    if total_corrupt:
+        print(f"\nCẢNH BÁO: {total_corrupt} file bronze hỏng đã bị bỏ qua (xem 'corrupt_files' ở trên).")
 
 
 if __name__ == "__main__":
