@@ -14,3 +14,4 @@ serving/clickhouse/.env
 
 out_real/
 data/
+speed/logs/
