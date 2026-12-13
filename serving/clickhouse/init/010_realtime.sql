@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS bigdata.station_status_rt
     is_returning             UInt8,
     vehicle_types_available  Map(String, UInt16),
     source_version           LowCardinality(String) DEFAULT '',
-    ingest_ts                DateTime64(3, 'UTC')
+    ingest_ts                DateTime64(3, 'UTC'),
+    written_ts               DateTime64(3, 'UTC')
 )
 ENGINE = ReplacingMergeTree(ingest_ts)
 PARTITION BY toYYYYMMDD(event_ts)
@@ -98,7 +99,7 @@ PARTITION BY toYYYYMM(ts)
 ORDER BY (system_id, ts, station_id)
 TTL toDateTime(ts) + INTERVAL 90 DAY DELETE;
 
-CREATE TABLE IF NOT EXISTS bigdata.weather_latest
+CREATE TABLE IF NOT EXISTS bigdata.weather_lastest
 (
     location_id           LowCardinality(String),
     time                  DateTime('UTC'),
@@ -117,7 +118,9 @@ CREATE TABLE IF NOT EXISTS bigdata.weather_latest
     wind_direction_10m    Nullable(UInt16),
     wind_gusts_10m        Nullable(Float32),
     visibility            Nullable(Float32),
-    weather_code          Nullable(UInt16)
+    weather_code          Nullable(UInt16),
+    ingest_ts             DateTime64(3, 'UTC'),
+    written_ts            DateTime64(3, 'UTC')           
 )
 ENGINE = ReplacingMergeTree(fetch_time)
 PARTITION BY toYYYYMM(time)
