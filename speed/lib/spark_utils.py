@@ -31,8 +31,9 @@ class ConsoleBatchMetricsListener(StreamingQueryListener):
             else 0
         )
         log.info(
-            "[Batch #%d] input=%d | output=%d | state_total=%d | state_updated=%d | dropped_late=%d | watermark=%s",
+            "[Batch #%d] query=%s | input=%d | output=%d | state_total=%d | state_updated=%d | dropped_late=%d | watermark=%s",
             p.batchId,
+            p.name or "unnamed",
             p.numInputRows,
             output_rows,
             state_rows,

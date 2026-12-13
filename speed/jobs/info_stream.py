@@ -40,8 +40,9 @@ def start_station_info_stream(
             if not rows:
                 return
 
-            updated = processor.process_station_info_batch(rows, batch_id=batch_id)
+            updated = processor.process_station_info_batch(rows, batch_id=batch_id, commit=False)
             sink.write_station_info(updated, batch_id=batch_id)
+            processor.commit_station_info_batch(batch_id)
             log.info(
                 "[Info Batch #%d] rows=%d | stations_cached=%d",
                 batch_id,

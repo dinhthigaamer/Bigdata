@@ -67,25 +67,37 @@ def start_station_status_stream(
                 cols = [c for c in DISPLAY_COL_NAMES if c in batch_df.columns]
                 batch_df.select(*cols).show(args.num_rows, truncate=False)
 
-            result = processor.process_status_batch(rows, batch_id=batch_id)
+            result = processor.process_status_batch(rows, batch_id=batch_id, commit=False)
+            if result.metrics is None:
+                log.info(
+                    "[Batch #%d] replay skipped (already committed <= %s)",
+                    batch_id,
+                    processor.last_batch_id,
+                )
+                return
+
             status_stats = sink.write_station_status_rt(result.status_rt, batch_id=batch_id)
             sink.write_deltas(result.deltas, batch_id=batch_id)
             sink.write_alerts(result.alerts, batch_id=batch_id)
+            processor.commit_status_batch(batch_id)
+            metrics = processor.record_metrics(result.metrics, latency_stats=status_stats)
 
-            rebalance_count = sum(1 for d in result.deltas if d.is_rebalance == 1)
+            rebalance_count = metrics.rebalance_filtered if metrics is not None else 0
             latency_note = (
                 f" | e2e_p50={status_stats.p50_ms}ms p95={status_stats.p95_ms}ms"
                 if status_stats is not None
                 else ""
             )
             log.info(
-                "[Batch #%d] status_out=%d | status_rt=%d | deltas=%d (rebalance=%d) | alerts_emitted=%d%s",
+                "[Batch #%d] status_out=%d | status_rt=%d | deltas=%d (rebalance=%d) | alerts_emitted=%d | missing_dropped=%d | dup_stale=%d%s",
                 batch_id,
                 len(rows),
                 len(result.status_rt),
                 len(result.deltas),
                 rebalance_count,
                 len(result.alerts),
+                result.missing_data_dropped,
+                result.dup_or_stale_skipped,
                 latency_note,
             )
         finally:

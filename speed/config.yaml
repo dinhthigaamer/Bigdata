@@ -26,3 +26,7 @@ storage:
   clickhouse_user: "bigdata"
   clickhouse_password: "bigdata123"
   jsonl_dir: "speed/logs"            # Thư mục lưu JSONL cục bộ khi bật sink jsonl
+
+monitoring:
+  metrics_log_path: "speed/logs/metrics_log.jsonl"
+  watchdog_interval_seconds: 30

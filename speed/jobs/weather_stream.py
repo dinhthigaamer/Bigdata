@@ -40,8 +40,9 @@ def start_weather_stream(
             if not rows:
                 return
 
-            updated = processor.process_weather_batch(rows, batch_id=batch_id)
+            updated = processor.process_weather_batch(rows, batch_id=batch_id, commit=False)
             stats = sink.write_weather_latest(updated, batch_id=batch_id)
+            processor.commit_weather_batch(batch_id)
             latency_note = (
                 f" | e2e_p50={stats.p50_ms}ms p95={stats.p95_ms}ms"
                 if stats is not None
