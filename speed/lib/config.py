@@ -53,6 +53,14 @@ class StorageConfig:
 
 
 @dataclass
+class MonitoringConfig:
+    """Per-cycle monitoring metrics output and silent-station watchdog settings."""
+
+    metrics_log_path: str = "speed/logs/metrics_log.jsonl"
+    watchdog_interval_seconds: int = 30
+
+
+@dataclass
 class SpeedConfig:
     """Root configuration model matching speed/config.yaml."""
 
@@ -60,6 +68,7 @@ class SpeedConfig:
     delta: DeltaConfig = field(default_factory=DeltaConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
+    monitoring: MonitoringConfig = field(default_factory=MonitoringConfig)
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -144,6 +153,7 @@ def load_config(path: Optional[Union[str, Path]] = None) -> SpeedConfig:
     d_raw = data.get("delta") or {}
     a_raw = data.get("alerts") or {}
     st_raw = data.get("storage") or {}
+    m_raw = data.get("monitoring") or {}
 
     return SpeedConfig(
         streaming=StreamingConfig(
@@ -180,5 +190,11 @@ def load_config(path: Optional[Union[str, Path]] = None) -> SpeedConfig:
                 else StorageConfig.clickhouse_password
             ),
             jsonl_dir=str(st_raw.get("jsonl_dir") or StorageConfig.jsonl_dir),
+        ),
+        monitoring=MonitoringConfig(
+            metrics_log_path=str(m_raw.get("metrics_log_path") or MonitoringConfig.metrics_log_path),
+            watchdog_interval_seconds=int(
+                m_raw.get("watchdog_interval_seconds", MonitoringConfig.watchdog_interval_seconds)
+            ),
         ),
     )
