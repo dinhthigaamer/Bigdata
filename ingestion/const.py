@@ -24,9 +24,4 @@ SYSTEMS = [
         "version": "2.2",
         "system_id": "veo-nyq",
     }
-    # {
-    #     "url": "https://gbfs.velobixi.com/gbfs/2-2/gbfs.json",
-    #     "version": "2.2",
-    #     "system_id": "velobixi",
-    # },
 ]

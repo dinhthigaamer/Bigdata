@@ -16,13 +16,35 @@ import heapq
 import itertools
 import json
 import logging
-
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Optional
-
+from typing import Iterator, List, Optional
+from common.schemas import station_info, station_status, weather
+from ingestion.sinks import KafkaSink, JsonlSink
+from pydantic import BaseModel
+from common.schemas.station_info import StationInfo
+from common.schemas.station_status import StationStatus
+from common.schemas.weather import WeatherMessage
+from common.envelope import (StationInfoEnvelope, StationStatusEnvelope, WeatherEnvelope,
+                             DlqEnvelope, RawEnvelope)
 log = logging.getLogger("gbfs.replay")
 
+STATION_INFO_URLS = [
+    "https://gbfs.lyft.com/gbfs/2.3/bkn/en/station_information.json",
+    "https://data.lime.bike/api/partners/v2/gbfs/new_york/station_information"    
+]
+
+STATION_STATUS_URLS = [
+    "https://mds.bird.co/gbfs/v2/public/new-york/station_status.json",
+    "https://gbfs.lyft.com/gbfs/2.3/bkn/en/station_status.json",
+    "https://data.lime.bike/api/partners/v2/gbfs/new_york/station_status",
+]
+
+FREE_BIKE_STATUS_URLS = [
+    "https://data.lime.bike/api/partners/v2/gbfs/new_york/free_bike_status",
+    "https://cluster-prod.veoride.com/api/shares/name/nyc/gbfs/free_bike_status",
+    "https://cluster-prod.veoride.com/api/shares/name/nyq/gbfs/free_bike_status"
+]
 
 # ------------------------------------------------------------------ Parse time
 
@@ -40,7 +62,7 @@ def read_jsonl(
 ) -> Iterator[dict]:
     """
     Đọc từng dòng JSONL và trả về dictionary.
-
+     
     - Mỗi lần yield trả về một dòng dữ liệu.
     - Bỏ qua dòng rỗng.
     - Bỏ qua dòng JSON không hợp lệ.
@@ -68,7 +90,76 @@ def read_jsonl(
 
             yield record
 
+def parse_record(record: dict) -> List[BaseModel]:
+    try:
+        # print(record)
 
+        system_id = record.get("system_id")
+        fetched_at = record.get("fetched_at")
+        source_last_updated = record.get("source_last_updated")
+        source_ttl = record.get("source_ttl")
+        payload = record.get("payload")
+        url = record.get("url")
+        source_version = record.get("source_version")
+        
+        kwargs = {
+            "source_version": source_version,
+            "system_id": system_id,
+            "source_last_updated": source_last_updated,
+            "source_ttl": source_ttl,
+            "fetched_at": fetched_at
+        }
+
+        if url in STATION_INFO_URLS:
+            station_info_list = station_info.normalize_information(payload, system_id)
+            station_info_envelopes = [
+                StationInfoEnvelope.build(
+                    feed=None,
+                    payload=station_info_,
+                    **kwargs
+                )
+                for station_info_ in station_info_list
+            ]
+            
+            return station_info_envelopes
+            # for station_info_ in station_info_list:
+            #     yield StationInfoEnvelope.build(
+            #         feed=None,
+            #         payload=station_info_,
+            #         **kwargs
+            #     )
+
+        elif url in STATION_STATUS_URLS:
+            station_status_list = station_status.normalize_status(payload, system_id)
+           
+            station_status_envelopes = [
+                StationStatusEnvelope.build(
+                    feed=None,
+                    payload=station_status_,
+                    **kwargs
+                )
+                for station_status_ in station_status_list
+            ]
+            return station_status_envelopes
+        
+        elif system_id == "open-meteo:nyc":
+            weather = WeatherMessage.model_validate(record['payload'])
+            weather_envelope = WeatherEnvelope.model_validate({
+                "system_id": system_id,
+                "source_ttl": source_ttl,
+                "source_version": source_version,
+                "source_last_updated": source_last_updated,
+                "fetched_at": fetched_at,
+                "payload": weather
+            })
+            return [weather_envelope]
+
+        return None
+
+    except Exception as e:
+        log.exception("Không thể parse record: %s", e)
+        return None
+    
 # ------------------------------------------------------------------ Replay
 
 
@@ -154,7 +245,7 @@ def main():
 
     parser.add_argument(
         "--raw-dir",
-        default="out",
+        default="data/raw",
         help="Thư mục chứa các file JSONL"
     )
 
@@ -197,15 +288,13 @@ def main():
     )
 
     # Tìm các file raw.
-    # paths = sorted(
-    #     Path(args.raw_dir).glob("raw.http_response.*.jsonl")
-    # )
-
-    paths = [
-        Path('/home/pthi35/code/Hust/2026_1/Pig Data/btl_bigdata/data/raw/raw.http_response.lyft_nyc.jsonl'),
-        # Path('btl_bigdata/data/raw/weather.open_meteo.nyc.jsonl')
-    ]
-
+    paths = sorted(
+        list(Path(args.raw_dir).glob("raw.http_response.*.jsonl"))
+        + list(Path(args.raw_dir).glob("*.open_meteo.nyc.jsonl"))
+    )
+    
+    log.info("Đang đọc dữ liệu từ %s", paths)
+    
     if not paths:
         raise SystemExit(
             f"Không tìm thấy file JSONL trong {args.raw_dir}"
@@ -213,6 +302,9 @@ def main():
 
     log.info("Tìm thấy %d file JSONL", len(paths))
 
+    jsonl_sink = JsonlSink(out_dir="data/replay_output")
+    kafka_sink = KafkaSink("localhost:9092")
+    
     count = 0
 
     # Đọc và trả về từng dòng dữ liệu.
@@ -222,10 +314,15 @@ def main():
         start=args.start,
         end=args.end,
     ):
-        print(json.dumps(record, ensure_ascii=False))
-        count += 1
-
-    log.info("Đã đọc %d dòng dữ liệu", count)
+        try:
+            envelopes = parse_record(record)
+            if not envelopes or len(envelopes)==0:
+                continue 
+            kafka_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
+            # jsonl_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
+            log.info("Send complete %d to kafka producer", len(envelopes))
+        except Exception as e:
+            log.exception("Error when sink envelope %s", envelopes)
 
 
 if __name__ == "__main__":

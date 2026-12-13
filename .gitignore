@@ -2,7 +2,6 @@ venv/
 .venv/
 __pycache__/
 *.pyc
-docs/
 checkpoints/
 .pytest_cache/
 
@@ -14,3 +13,4 @@ serving/clickhouse/.env
 
 out_real/
 data/
+speed/logs/

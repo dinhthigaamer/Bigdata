@@ -537,10 +537,11 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
 
         return backoff
 
-# 
-def from_raw_to_kafka(sink, envelope):
-  pass
-  
+def run_from_replay():
+    from replay import replay
+    
+    replay()
+    
 def main() -> None:
     """Điểm vào chương trình: đọc tham số, dựng task, chạy vòng lặp lập lịch.
 
@@ -566,6 +567,7 @@ def main() -> None:
     ap.add_argument("--once", action="store_true",
                     help="poll mỗi task đúng 1 lần rồi thoát")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("-replay", action="store_true", help="chạy replay từ raw.http_response.*.jsonl")
     args = ap.parse_args()
 
     logging.basicConfig(
@@ -593,24 +595,6 @@ def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
 
-    # try:
-    #     (phiên bản cũ chạy tuần tự trong 1 thread - giữ lại để tham khảo)
-    #     if args.once:
-    #         for t in tasks:
-    #             run_task(session, sink, t, tasks)
-    #         return
-    #     while not stop.is_set():
-    #         task = min(tasks, key=lambda t: t.next_due)
-    #         wait = task.next_due - time.monotonic()
-    #         if wait > 0:
-    #             stop.wait(wait)
-    #             continue
-    #         task.next_due = time.monotonic() + run_task(session, sink, task, tasks)
-    # finally:
-    #     sink.close()
-    #     session.close()
-    #     log.info("Đã dừng.")
-
     MAX_WORKERS = 8
 
     try:
@@ -637,6 +621,7 @@ def main() -> None:
                         if any(t is task for t in running.values()):
                             continue
 
+    
                         if task.next_due <= now:
                             future = executor.submit(
                                 worker_run, sink, task, tasks
@@ -661,7 +646,6 @@ def main() -> None:
     finally:
         sink.close()
         log.info("Đã dừng.")
-
 
 if __name__ == "__main__":
     main()

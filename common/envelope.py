@@ -122,13 +122,30 @@ class GbfsEnvelope(EnvelopeBase):
     """Logic chung của các feed GBFS: metadata nằm ở cấp feed (version, last_updated, ttl)."""
 
     @classmethod
-    def build(cls, feed: dict, payload: BaseModel):
-        ttl = feed.get("ttl")
+    def build(cls, feed: dict, payload: BaseModel, **kwargs):
+        ttl = kwargs.get("source_ttl")
+        source_version = kwargs.get("source_version")
+        source_last_updated = kwargs.get("source_last_updated")
+        fetched_at = kwargs.get("fetched_at")
+        system_id = kwargs.get("system_id")
+        
+        if ttl is None: 
+            ttl = feed.get("ttl")
+        if source_version is None:
+            source_version = str(feed.get("version", "2.2"))
+        if source_last_updated is None:
+            source_last_updated = feed.get("last_updated")
+        if fetched_at is None:
+            fetched_at = datetime.now(timezone.utc)
+        if system_id is None:
+            system_id = payload.system_id
+            
         return cls(
-            system_id=payload.system_id,
-            source_version=str(feed.get("version", "2.2")),
-            source_last_updated=to_dt(feed.get("last_updated")),
-            source_ttl=int(ttl) if isinstance(ttl, (int, float)) else None,
+            system_id=system_id,
+            source_version=source_version,
+            source_last_updated=to_dt(source_last_updated),
+            source_ttl=ttl,
+            fetched_at=fetched_at,
             payload=payload,
         )
 
@@ -138,7 +155,7 @@ class GbfsEnvelope(EnvelopeBase):
 
 class StationStatusEnvelope(GbfsEnvelope):
     topic: ClassVar[str] = "station.status"
-    record_type: Literal["station_status"] = "station.status"
+    record_type: Literal["station_status"] = "station_status"
     payload: StationStatus
 
 
