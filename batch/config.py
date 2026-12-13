@@ -4,7 +4,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict
 
+try:
+    from dotenv import load_dotenv
+except ImportError:  # Container không cài python-dotenv (vd: spark) đã nhận env từ Docker
+    def load_dotenv(*args, **kwargs):
+        return False
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(REPO_ROOT / ".env")
+
 DEFAULT_DATA_DIR = REPO_ROOT / "data"
 DEFAULT_OUT_DIR = REPO_ROOT / "out"
 
@@ -27,9 +35,9 @@ SPARK_JARS_PACKAGES = ",".join([
 ])
 
 TOPIC_TO_DATASET: Dict[str, str] = {
-    "gbfs.station_status": "station_status",
-    "gbfs.station_information": "station_information",
-    "weather.open_meteo": "weather",
+    "station.status": "station_status",
+    "station.info": "station_information",
+    "weather": "weather",
 }
 
 DATASET_TO_TOPIC: Dict[str, str] = {v: k for k, v in TOPIC_TO_DATASET.items()}
@@ -90,4 +98,5 @@ class BatchConfig:
 
 
 def load_config() -> BatchConfig:
+    # print(os.getenv("BACKEND_STORAGE"))
     return BatchConfig()

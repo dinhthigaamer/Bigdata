@@ -3,8 +3,9 @@ import traceback
 
 from serving.libs.ch_writer import ClickHouseWriter
 from common.envelope import parse_envelope
+from pathlib import Path
 
-PATH = "./out/gbfs.station_information.citi-bike-nyc.jsonl"
+PATHS = Path("./static_data").glob("*.jsonl")
 BATCH = 2000
 LIMIT = None   # đặt = 1 hoặc 5 để test thử vài dòng, None = đọc hết
 
@@ -26,11 +27,12 @@ def main():
     total = 0
     batch = []
 
-    with ClickHouseWriter() as w, open(PATH, "r", encoding="utf-8") as f:
-        for lineno, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
+    for path in PATHS:
+        with ClickHouseWriter() as w, open(path, "r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
 
             try:
                 info = parse_envelope(line).payload     # StationInfo
