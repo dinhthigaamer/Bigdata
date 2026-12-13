@@ -4,11 +4,11 @@ kafka:
   bootstrap_servers: localhost:9092
   # khoá logic -> tên topic thật. Các topic này cũng được docker compose (kafka-init) tạo sẵn.
   topics:
-    station_info:   {name: gbfs.station_information,   partitions: 1, config: {cleanup.policy: compact}}
-    station_status: {name: gbfs.station_status, partitions: 3, config: {retention.ms: "86400000"}}
+    station_info:   {name: station.info,   partitions: 1, config: {cleanup.policy: compact}}
+    station_status: {name: station.status, partitions: 3, config: {retention.ms: "86400000"}}
     vehicle_status: {name: vehicle.status, partitions: 3, config: {retention.ms: "86400000"}}
-    weather:        {name: weather.open_meteo,        partitions: 1, config: {retention.ms: "604800000"}}
-    dlq:            {name: ingestion.dlq,            partitions: 1, config: {retention.ms: "1209600000"}}
+    weather:        {name: weather,        partitions: 1, config: {retention.ms: "604800000"}}
+    dlq:            {name: ingestion.dlq,  partitions: 1, config: {retention.ms: "1209600000"}}
   producer:
     linger_ms: 50
     compression: lz4
