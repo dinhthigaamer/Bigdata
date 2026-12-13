@@ -44,6 +44,7 @@ STATION_STATUS_COLUMNS = [
     "vehicle_types_available",
     "source_version",
     "ingest_ts",
+    "written_ts",
 ]
 
 DIM_STATION_COLUMNS = [
@@ -93,6 +94,8 @@ WEATHER_LATEST_COLUMNS = [
     "latitude",
     "longitude",
     "fetch_time",
+    "ingest_ts",
+    "written_ts",
     "source",
     "interval_seconds",
     "temperature_2m",
@@ -469,6 +472,8 @@ class ClickHouseSink(BaseSink):
         self._lock = threading.Lock()
         self._injected_client = client is not None
         self._client = client if client is not None else self._connect()
+        self._table_columns_cache: dict[str, Optional[set[str]]] = {}
+        self._warned_missing_cols: set[tuple[str, tuple[str, ...]]] = set()
 
         if auto_init:
             self.ensure_tables()
@@ -527,6 +532,26 @@ class ClickHouseSink(BaseSink):
                 client.command(stmt)
 
         self._run_with_retry(_exec_ddl)
+        self._table_columns_cache.clear()
+
+    def _get_table_columns(self, table: str) -> Optional[set[str]]:
+        """Inspect ClickHouse table columns once so inserts write ingest_ts/written_ts when present."""
+        if table in self._table_columns_cache:
+            return self._table_columns_cache[table]
+        if self._client is not None and not hasattr(self._client, "query"):
+            self._table_columns_cache[table] = None
+            return None
+
+        full_table = f"{self.database}.{table}"
+
+        def _exec_describe(client):
+            return client.query(f"DESCRIBE TABLE {full_table}")
+
+        res = self._run_with_retry(_exec_describe)
+        cols = {str(row[0]) for row in getattr(res, "result_rows", ()) if row}
+        resolved = cols if cols else None
+        self._table_columns_cache[table] = resolved
+        return resolved
 
     def _insert_rows(
         self,
@@ -538,12 +563,29 @@ class ClickHouseSink(BaseSink):
         if not rows:
             return
         full_table = f"{self.database}.{table}"
+        existing_cols = self._get_table_columns(table)
+        target_cols = column_names
+        target_rows = rows
+        if existing_cols is not None:
+            keep_indices = [i for i, col in enumerate(column_names) if col in existing_cols]
+            dropped = tuple(col for col in column_names if col not in existing_cols)
+            if dropped and (table, dropped) not in self._warned_missing_cols:
+                self._warned_missing_cols.add((table, dropped))
+                log.warning(
+                    "Table %s does not yet have columns %s; skipping them until DDL is updated",
+                    full_table,
+                    dropped,
+                )
+            if not keep_indices:
+                return
+            target_cols = [column_names[i] for i in keep_indices]
+            target_rows = [[row[i] for i in keep_indices] for row in rows]
 
         def _exec_insert(client) -> None:
             client.insert(
                 full_table,
-                rows,
-                column_names=column_names,
+                target_rows,
+                column_names=target_cols,
             )
 
         self._run_with_retry(_exec_insert)
@@ -552,7 +594,8 @@ class ClickHouseSink(BaseSink):
         now_dt = datetime.now(timezone.utc)
         rows: list[list[Any]] = []
         for r in records:
-            ingest_dt = _req_dt(r.ingest_ts, now_dt)
+            written_dt = _req_dt(r.written_ts, now_dt)
+            ingest_dt = _req_dt(r.ingest_ts, written_dt)
             event_dt = _req_dt(r.event_ts, ingest_dt)
             snapshot_dt = _req_dt(r.snapshot_ts, event_dt)
             vt_map = {str(k): _uint16(v) for k, v in (r.vehicle_types_available or {}).items()}
@@ -573,6 +616,7 @@ class ClickHouseSink(BaseSink):
                 vt_map,
                 r.source_version,
                 ingest_dt,
+                written_dt,
             ])
         return rows
 
@@ -603,7 +647,9 @@ class ClickHouseSink(BaseSink):
         now_dt = datetime.now(timezone.utc)
         rows: list[list[Any]] = []
         for r in records:
-            fetch_dt = _req_dt(r.fetch_time, now_dt)
+            written_dt = _req_dt(r.written_ts, now_dt)
+            fetch_dt = _req_dt(r.fetch_time, written_dt)
+            ingest_dt = _req_dt(r.ingest_ts, fetch_dt)
             observed_dt = _req_dt(r.observed_at, fetch_dt).replace(microsecond=0)
             rows.append([
                 r.location_id,
@@ -612,6 +658,8 @@ class ClickHouseSink(BaseSink):
                 float(r.latitude),
                 float(r.longitude),
                 fetch_dt,
+                ingest_dt,
+                written_dt,
                 r.source or "open_meteo",
                 _uint(r.interval_seconds, 900),
                 float(r.temperature_2m) if r.temperature_2m is not None else None,
