@@ -19,13 +19,13 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, List, Optional
-from common.schemas import station_info, station_status, weather
+from common.schemas import station_info, station_status, free_bike_status, weather
 from ingestion.sinks import KafkaSink, JsonlSink
 from pydantic import BaseModel
 from common.schemas.station_info import StationInfo
 from common.schemas.station_status import StationStatus
 from common.schemas.weather import WeatherMessage
-from common.envelope import (StationInfoEnvelope, StationStatusEnvelope, WeatherEnvelope,
+from common.envelope import (StationInfoEnvelope, StationStatusEnvelope, WeatherEnvelope, FreeBikeStatusEnvelope,
                              DlqEnvelope, RawEnvelope)
 log = logging.getLogger("gbfs.replay")
 
@@ -122,12 +122,6 @@ def parse_record(record: dict) -> List[BaseModel]:
             ]
             
             return station_info_envelopes
-            # for station_info_ in station_info_list:
-            #     yield StationInfoEnvelope.build(
-            #         feed=None,
-            #         payload=station_info_,
-            #         **kwargs
-            #     )
 
         elif url in STATION_STATUS_URLS:
             station_status_list = station_status.normalize_status(payload, system_id)
@@ -142,6 +136,19 @@ def parse_record(record: dict) -> List[BaseModel]:
             ]
             return station_status_envelopes
         
+        elif url in FREE_BIKE_STATUS_URLS:
+            free_bike_status_list = free_bike_status.normalize_free_bike(payload, system_id)
+            
+            free_bike_status_envelopes = [
+                FreeBikeStatusEnvelope.build(
+                    feed=None,
+                    payload=free_bike_,
+                    **kwargs
+                )
+                for free_bike_ in free_bike_status_list
+            ]
+            return free_bike_status_envelopes
+            
         elif system_id == "open-meteo:nyc":
             weather = WeatherMessage.model_validate(record['payload'])
             weather_envelope = WeatherEnvelope.model_validate({
@@ -318,8 +325,8 @@ def main():
             envelopes = parse_record(record)
             if not envelopes or len(envelopes)==0:
                 continue 
-            kafka_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
-            # jsonl_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
+            # kafka_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
+            jsonl_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
             log.info("Send complete %d to kafka producer", len(envelopes))
         except Exception as e:
             log.exception("Error when sink envelope %s", envelopes)

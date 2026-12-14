@@ -14,6 +14,7 @@ from typing import Annotated, Any, ClassVar, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from common.schemas.station_info import StationInfo
+from common.schemas.free_bike_status import FreeBikeStatus
 from common.schemas.station_status import StationStatus, to_dt
 from common.schemas.weather import WeatherMessage
 
@@ -164,7 +165,11 @@ class StationInfoEnvelope(GbfsEnvelope):
     record_type: Literal["station_information"] = "station_information"
     payload: StationInfo
 
-
+class FreeBikeStatusEnvelope(GbfsEnvelope):
+    topic: ClassVar[str] = "vehicle.status"
+    record_type: Literal["free_bike_status"] = "free_bike_status"
+    payload: FreeBikeStatus 
+    
 # --------------------------------------------------------------- Weather
 class WeatherEnvelope(EnvelopeBase):
     """Thời tiết: không có feed-level metadata, system_id suy ra từ location_id."""

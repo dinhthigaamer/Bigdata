@@ -36,10 +36,12 @@ from typing import Optional
 
 import requests
 
-from common.envelope import (StationInfoEnvelope, StationStatusEnvelope, WeatherEnvelope,
+from common.envelope import (StationInfoEnvelope, StationStatusEnvelope, WeatherEnvelope, FreeBikeStatusEnvelope,
                              DlqEnvelope, RawEnvelope)
 from common.schemas.station_info import normalize_information
 from common.schemas.station_status import normalize_status
+from common.schemas.free_bike_status import normalize_free_bike
+
 from common.schemas.weather import VARIABLES, parse_weather_response
 from concurrent.futures import ThreadPoolExecutor
 from ingestion.const import SYSTEMS
@@ -51,11 +53,13 @@ log = logging.getLogger("gbfs.polling")
 FEEDS = {
     "station_status": (StationStatusEnvelope, normalize_status),
     "station_information": (StationInfoEnvelope, normalize_information),
+    "free_bike_status": (FreeBikeStatusEnvelope, normalize_free_bike)
 }
 
 # Feed chỉ thu thập raw (chưa có schema/hàm chuẩn hóa): lưu nguyên response vào raw.http_response.
 # Lưu ý: MỌI feed đều là tùy chọn, hệ thống nào thiếu feed nào thì task đó tự bỏ qua.
-RAW_ONLY_FEEDS = {"free_bike_status"}
+# RAW_ONLY_FEEDS = {"free_bike_status"}
+RAW_ONLY_FEEDS = {}
 
 # Toàn bộ feed sẽ được poll cho mỗi hệ thống
 FEED_NAMES = [*FEEDS, *sorted(RAW_ONLY_FEEDS)]
@@ -63,7 +67,7 @@ FEED_NAMES = [*FEEDS, *sorted(RAW_ONLY_FEEDS)]
 # Địa điểm lấy thời tiết (location_id khớp với hệ thống GBFS cùng thành phố)
 LOCATIONS = [
     {"location_id": "nyc", "latitude": 40.7128, "longitude": -74.0060},
-    {"location_id": "montreal", "latitude": 45.5017, "longitude": -73.5673},
+    # {"location_id": "montreal", "latitude": 45.5017, "longitude": -73.5673},
 ]
 
 WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
@@ -469,7 +473,7 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
             return next_interval_for(task, interval)
 
         envelope_cls, normalize = FEEDS[task.feed_name]
-
+        
         # Lưu nguyên snapshot mới (sau dedupe, trước chuẩn hóa) nếu bật --raw
         if task.collect_raw:
             capture_raw(sink, system_id, "gbfs", task.feed_name, feed, meta)
@@ -588,7 +592,7 @@ def main() -> None:
                                   collect_raw=args.raw or raw_only,
                                   raw_only=raw_only))
     tasks += [WeatherTask(location=loc, collect_raw=args.raw)
-              for loc in LOCATIONS]
+              for loc in LOCATIONS] 
 
     # Nhận Ctrl+C / kill -> set cờ stop để vòng lặp thoát êm thay vì chết đột ngột
     stop = threading.Event()
