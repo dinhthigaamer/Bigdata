@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS bigdata.dim_station
 ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (system_id, station_id);
 
-CREATE TABLE IF NOT EXISTS bigdata.station_latest
+CREATE TABLE IF NOT EXISTS bigdata.station_lastest
 (
     system_id                LowCardinality(String),
     station_id               String,
