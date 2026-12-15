@@ -8,7 +8,7 @@ import threading
 from typing import Any, Optional, Union
 
 from speed.lib.config import SpeedConfig
-from speed.lib.models import (
+from speed.lib.processing.records import (
     CARGO_VEHICLE_TYPE_IDS,
     AlertRecord,
     CycleMetricsRecord,
@@ -31,7 +31,7 @@ from speed.lib.models import (
     _safe_opt_int,
     _safe_opt_nonneg_int,
 )
-from speed.lib.rules import (
+from speed.lib.processing.delta_and_alerts import (
     ALERT_TITLES,
     _build_silent_disconnect_alert,
     _compute_delta_record,

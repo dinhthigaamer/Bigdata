@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 from typing import Any, Optional, Sequence, Union
 
-from speed.lib.models import (
+from speed.lib.processing.records import (
     AlertRecord,
     DeltaRecord,
     StationInfoRecord,

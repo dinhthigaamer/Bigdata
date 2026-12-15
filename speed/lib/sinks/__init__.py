@@ -1,7 +1,7 @@
 """Layer 3 output sink factory and backward-compatible public re-exports."""
 from typing import Optional
 
-from speed.lib.clickhouse_sink import (
+from speed.lib.sinks.clickhouse import (
     ALERTS_LOG_COLUMNS,
     DEFAULT_DDL_DIR,
     DIM_STATION_COLUMNS,
@@ -11,7 +11,7 @@ from speed.lib.clickhouse_sink import (
     ClickHouseSink,
 )
 from speed.lib.config import SpeedConfig
-from speed.lib.sink_base import (
+from speed.lib.sinks.base import (
     BaseSink,
     CompositeSink,
     ConsoleSink,

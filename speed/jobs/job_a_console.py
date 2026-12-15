@@ -12,9 +12,9 @@ from speed.jobs.info_stream import start_station_info_stream
 from speed.jobs.status_stream import start_station_status_stream
 from speed.jobs.weather_stream import start_weather_stream
 from speed.lib.config import load_config
-from speed.lib.processor import StatefulStationProcessor
+from speed.lib.processing import StatefulStationProcessor
 from speed.lib.sinks import build_sink
-from speed.lib.spark_utils import ConsoleBatchMetricsListener, build_spark_session
+from speed.lib.spark.session import ConsoleBatchMetricsListener, build_spark_session
 
 logging.basicConfig(
     level=logging.INFO,

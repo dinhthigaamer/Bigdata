@@ -4,10 +4,10 @@ import logging
 
 from pyspark.sql import SparkSession
 
-from speed.lib.processor import StatefulStationProcessor
+from speed.lib.processing import StatefulStationProcessor
 from speed.lib.sinks import BaseSink
-from speed.lib.spark_utils import configure_trigger, read_kafka_topic
-from speed.lib.transforms import (
+from speed.lib.spark.session import configure_trigger, read_kafka_topic
+from speed.lib.spark.envelope_parser import (
     dedup_and_watermark_station_info,
     parse_station_info_envelope,
 )

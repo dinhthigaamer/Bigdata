@@ -9,7 +9,7 @@ import time
 from typing import Any, Optional, Union
 import uuid
 
-from speed.lib.models import (
+from speed.lib.processing.records import (
     AlertRecord,
     DeltaRecord,
     StationInfoRecord,
@@ -17,11 +17,11 @@ from speed.lib.models import (
     WeatherRecord,
     _parse_dt,
 )
-from speed.lib.sink_base import BaseSink, LatencyStats, _log_stats, stamp_written_ts
+from speed.lib.sinks.base import BaseSink, LatencyStats, _log_stats, stamp_written_ts
 
 log = logging.getLogger("speed.sinks")
 
-DEFAULT_DDL_DIR = Path(__file__).resolve().parents[2] / "serving" / "clickhouse" / "init"
+DEFAULT_DDL_DIR = Path(__file__).resolve().parents[3] / "serving" / "clickhouse" / "init"
 
 # Exact column lists matching serving/clickhouse/init/010_realtime.sql (database: bigdata)
 STATION_STATUS_COLUMNS = [

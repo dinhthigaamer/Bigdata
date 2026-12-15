@@ -5,7 +5,7 @@ from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
 from speed.lib.config import VALID_WATERMARK_MODES
-from speed.lib.schemas import (
+from speed.lib.spark.kafka_schemas import (
     ENVELOPE_MAJOR_VERSION,
     STATION_INFO_ENVELOPE_SCHEMA,
     STATION_STATUS_ENVELOPE_SCHEMA,

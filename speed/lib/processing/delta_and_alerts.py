@@ -5,7 +5,7 @@ import json
 from typing import Any, Optional
 
 from speed.lib.config import AlertsConfig, DeltaConfig
-from speed.lib.models import (
+from speed.lib.processing.records import (
     AlertRecord,
     DeltaRecord,
     StationState,
