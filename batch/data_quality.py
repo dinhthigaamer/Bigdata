@@ -24,14 +24,15 @@ from batch.storage import (
     ensure_local_layout,
     list_date_partitions,
     list_parquet_files,
+    parse_envelope_compat,
     read_parquet_dir,
+    read_parquet_table_safe,
     resolve_pyarrow_fs_and_path,
 )
 from common.envelope import (
     StationInfoEnvelope,
     StationStatusEnvelope,
     WeatherEnvelope,
-    parse_envelope,
 )
 
 log = logging.getLogger("gbfs.batch.dq")
@@ -110,11 +111,15 @@ def _inspect_dataset_for_date(cfg: BatchConfig, dataset: str, target_date: str) 
     errors: Counter = Counter()
 
     for fpath in bronze_files:
-        for row in pq.read_table(fpath, filesystem=b_fs).to_pylist():
+        tbl = read_parquet_table_safe(b_fs, fpath)
+        if tbl is None:
+            errors["corrupt_parquet_file"] += 1
+            continue
+        for row in tbl.to_pylist():
             bronze_rows += 1
             raw = row.get("raw_envelope") or ""
             try:
-                env = parse_envelope(raw)
+                env = parse_envelope_compat(raw)
                 key, ev_date = _extract_dedup_key(dataset, env)
                 schema_valid_rows += 1
                 if ev_date and ev_date != target_date:

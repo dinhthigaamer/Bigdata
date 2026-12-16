@@ -78,7 +78,7 @@ try:
 
     dag = DAG(
         dag_id="gbfs_daily_batch_pipeline",
-        description="Pipeline Batch hằng ngày: chờ phân vùng Bronze -> Silver -> Data Quality",
+        description="Pipeline Batch hằng ngày: Bronze -> Silver -> Data Quality -> Gold -> ClickHouse",
         default_args=default_args,
         start_date=datetime(2026, 11, 1),
         schedule="15 0 * * *",
@@ -107,7 +107,29 @@ try:
             bash_command="cd /opt/workspace && python -m batch.data_quality --date {{ ds }}",
         )
 
-        wait_for_bronze_partition >> bronze_to_silver >> data_quality_report
+        silver_to_gold = BashOperator(
+            task_id="silver_to_gold",
+            bash_command="cd /opt/workspace && python -m batch.silver_to_gold --date {{ ds }}",
+        )
+
+        forecast_features = BashOperator(
+            task_id="forecast_features",
+            bash_command="cd /opt/workspace && python -m batch.forecast_features --date {{ ds }}",
+        )
+
+        gold_to_clickhouse = BashOperator(
+            task_id="gold_to_clickhouse",
+            bash_command="cd /opt/workspace && python -m batch.gold_to_clickhouse --date {{ ds }}",
+        )
+
+        (
+            wait_for_bronze_partition
+            >> bronze_to_silver
+            >> data_quality_report
+            >> silver_to_gold
+            >> forecast_features
+            >> gold_to_clickhouse
+        )
 
 except ImportError:
     log.debug("apache-airflow chưa cài cục bộ; bỏ qua đăng ký DAG.")

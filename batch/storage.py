@@ -1,11 +1,12 @@
 """Quản lý kết nối lưu trữ (S3A / MinIO / SeaweedFS / Local) và khởi tạo SparkSession."""
 import argparse
+import json
 import logging
 import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, Union
 
 import pandas as pd
 import pyarrow as pa
@@ -13,8 +14,11 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from batch.config import ALL_DATASETS, PINNED_VERSIONS, SPARK_JARS_PACKAGES, BatchConfig, load_config
+from common.envelope import parse_envelope
 
 log = logging.getLogger("gbfs.batch.storage")
+
+MIN_PARQUET_SIZE = 12
 
 
 def get_bucket_name(cfg: BatchConfig, layer: str) -> str:
@@ -85,8 +89,34 @@ def ensure_local_layout(cfg: Optional[BatchConfig] = None) -> None:
             (root / bucket / ds).mkdir(parents=True, exist_ok=True)
     for ds in ALL_DATASETS:
         (root / cfg.storage.silver_bucket / "quarantine" / ds).mkdir(parents=True, exist_ok=True)
-    for gold_sub in ("dq_reports", "station_hourly", "station_profile_24h"):
+    for gold_sub in ("dq_reports", "station_hourly", "station_profile_24h", "forecast_features"):
         (root / cfg.storage.gold_bucket / gold_sub).mkdir(parents=True, exist_ok=True)
+
+
+def parse_envelope_compat(raw: Union[dict, str, bytes]):
+    """Parse envelope và chuẩn hóa trường hợp `record_type == 'station.status'` bị gõ lệch ở main."""
+    obj: Any = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if isinstance(obj, dict) and obj.get("record_type") == "station.status":
+        obj = dict(obj)
+        obj["record_type"] = "station_status"
+    return parse_envelope(obj)
+
+
+def read_parquet_table_safe(fs: pafs.FileSystem, fpath: str) -> Optional[pa.Table]:
+    """Đọc 1 file Parquet an toàn; trả về None nếu file rỗng hoặc hỏng."""
+    try:
+        info = fs.get_file_info(fpath)
+        if info.size is not None and info.size < MIN_PARQUET_SIZE:
+            log.error("File parquet rỗng/quá nhỏ (%s bytes), bỏ qua: %s", info.size, fpath)
+            return None
+    except Exception as e:
+        log.debug("Không lấy được metadata của %s: %s", fpath, e)
+
+    try:
+        return pq.read_table(fpath, filesystem=fs)
+    except (pa.ArrowException, OSError) as e:
+        log.error("File parquet hỏng/không đọc được, bỏ qua: %s (%s)", fpath, str(e).splitlines()[0][:200])
+        return None
 
 
 def list_parquet_files(fs: pafs.FileSystem, root_path: str) -> List[str]:
@@ -117,11 +147,14 @@ def list_date_partitions(cfg: BatchConfig, layer: str, *subpaths: str) -> List[s
 
 
 def read_parquet_dir(fs: pafs.FileSystem, root_path: str) -> pd.DataFrame:
-    """Đọc và ghép toàn bộ `.parquet` dưới `root_path` thành DataFrame."""
+    """Đọc và ghép toàn bộ `.parquet` hợp lệ dưới `root_path` thành DataFrame."""
     files = list_parquet_files(fs, root_path)
     if not files:
         return pd.DataFrame()
-    return pd.concat([pq.read_table(f, filesystem=fs).to_pandas() for f in files], ignore_index=True)
+    tables = [tbl for tbl in (read_parquet_table_safe(fs, f) for f in files) if tbl is not None]
+    if not tables:
+        return pd.DataFrame()
+    return pd.concat([t.to_pandas() for t in tables], ignore_index=True)
 
 
 def build_spark_session(app_name: str = "GBFS-Batch-Layer", cfg: Optional[BatchConfig] = None):

@@ -1,4 +1,4 @@
-"""Cấu hình trung tâm cho Batch Layer (S3, Kafka, phiên bản ghim và ngưỡng nghiệp vụ)."""
+"""Cấu hình trung tâm cho Batch Layer (S3, Kafka, ClickHouse, phiên bản ghim và ngưỡng nghiệp vụ)."""
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -6,9 +6,13 @@ from typing import Dict
 
 try:
     from dotenv import load_dotenv
-except ImportError:  # Container không cài python-dotenv (vd: spark) đã nhận env từ Docker
+except ImportError:
     def load_dotenv(*args, **kwargs):
         return False
+
+# Đặt mặc định trước khi PyArrow/S3FileSystem khởi tạo để tránh lỗi checksum với SeaweedFS
+os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(REPO_ROOT / ".env")
@@ -40,6 +44,12 @@ TOPIC_TO_DATASET: Dict[str, str] = {
     "weather": "weather",
 }
 
+LEGACY_TOPIC_TO_DATASET: Dict[str, str] = {
+    "gbfs.station_status": "station_status",
+    "gbfs.station_information": "station_information",
+    "weather.open_meteo": "weather",
+}
+
 DATASET_TO_TOPIC: Dict[str, str] = {v: k for k, v in TOPIC_TO_DATASET.items()}
 
 ALL_DATASETS = tuple(TOPIC_TO_DATASET.values())
@@ -47,6 +57,11 @@ ALL_TOPICS = tuple(TOPIC_TO_DATASET.keys())
 
 SYSTEM_TO_LOCATION: Dict[str, str] = {
     "citi-bike-nyc": "nyc",
+    "lyft_nyc": "nyc",
+    "bird-new-york": "nyc",
+    "lime_new_york": "nyc",
+    "veo-nyc": "nyc",
+    "veo-nyq": "nyc",
     "velobixi": "montreal",
 }
 
@@ -59,6 +74,7 @@ POLL_INTERVAL_MINUTES = float(os.getenv("POLL_INTERVAL_MINUTES", "1.0"))
 MAX_GAP_MINUTES_FOR_DELTA = float(os.getenv("MAX_GAP_MINUTES_FOR_DELTA", "15.0"))
 WEATHER_INTERVAL_MINUTES = int(os.getenv("WEATHER_INTERVAL_MINUTES", "15"))
 WEATHER_SLOTS_PER_DAY = (24 * 60) // WEATHER_INTERVAL_MINUTES
+FEATURE_BUCKET_MINUTES = int(os.getenv("FEATURE_BUCKET_MINUTES", "5"))
 
 
 @dataclass(frozen=True)
@@ -90,13 +106,23 @@ class KafkaConfig:
 
 
 @dataclass(frozen=True)
+class ClickHouseBatchConfig:
+    host: str = field(default_factory=lambda: os.getenv("CH_HOST", "localhost"))
+    port: int = field(default_factory=lambda: int(os.getenv("CH_PORT", "8123")))
+    user: str = field(default_factory=lambda: os.getenv("CH_USER", "bigdata"))
+    password: str = field(default_factory=lambda: os.getenv("CH_PASSWORD", "bigdata123"))
+    database: str = field(default_factory=lambda: os.getenv("CH_DATABASE") or os.getenv("CH_DB", "bigdata"))
+    job_name: str = field(default_factory=lambda: os.getenv("BATCH_WATERMARK_JOB", "station_flow_batch"))
+
+
+@dataclass(frozen=True)
 class BatchConfig:
     s3: S3Config = field(default_factory=S3Config)
     storage: StorageLayout = field(default_factory=StorageLayout)
     kafka: KafkaConfig = field(default_factory=KafkaConfig)
+    clickhouse: ClickHouseBatchConfig = field(default_factory=ClickHouseBatchConfig)
     spark_master: str = field(default_factory=lambda: os.getenv("SPARK_MASTER", "local[*]"))
 
 
 def load_config() -> BatchConfig:
-    # print(os.getenv("BACKEND_STORAGE"))
     return BatchConfig()
