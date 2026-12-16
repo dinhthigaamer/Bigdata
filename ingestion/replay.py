@@ -325,8 +325,8 @@ def main():
             envelopes = parse_record(record)
             if not envelopes or len(envelopes)==0:
                 continue 
-            # kafka_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
-            jsonl_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
+            kafka_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
+            # jsonl_sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
             log.info("Send complete %d to kafka producer", len(envelopes))
         except Exception as e:
             log.exception("Error when sink envelope %s", envelopes)

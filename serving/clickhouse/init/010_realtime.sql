@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS bigdata.dim_station
 ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (system_id, station_id);
 
-CREATE TABLE IF NOT EXISTS bigdata.station_lastest
+CREATE TABLE IF NOT EXISTS bigdata.station_latest
 (
     system_id                LowCardinality(String),
     station_id               String,
@@ -99,7 +99,7 @@ PARTITION BY toYYYYMM(ts)
 ORDER BY (system_id, ts, station_id)
 TTL toDateTime(ts) + INTERVAL 90 DAY DELETE;
 
-CREATE TABLE IF NOT EXISTS bigdata.weather_lastest
+CREATE TABLE IF NOT EXISTS bigdata.weather_latest
 (
     location_id           LowCardinality(String),
     time                  DateTime('UTC'),
