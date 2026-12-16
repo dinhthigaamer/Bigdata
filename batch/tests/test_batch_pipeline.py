@@ -16,6 +16,7 @@ from batch.kafka_to_bronze import BRONZE_SCHEMA, _extract_record, read_files
 from batch.storage import ensure_local_layout
 from common.envelope import (
     DlqEnvelope,
+    RawEnvelope,
     StationInfoEnvelope,
     StationStatusEnvelope,
     WeatherEnvelope,
@@ -233,6 +234,42 @@ class BatchPipelineTests(unittest.TestCase):
             ts = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
             _write_bronze_envelopes(cfg, "station_status", [_status_envelope("st-1", last_reported=ts)], ts)
             self.assertTrue(bronze_partition_exists("2026-11-10", cfg=cfg))
+
+    def test_new_topics_skip_raw_and_corrupt_bronze_parquet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_local_cfg(tmp)
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            ts = datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc)
+
+            st_env = _status_envelope("st-1", last_reported=ts)
+            raw_env = RawEnvelope.build(
+                system_id="lyft_nyc",
+                source_kind="gbfs",
+                feed_name="station_status",
+                body={"data": {}},
+                url="https://example.test",
+                http_status=200,
+                body_sha256="abc",
+                body_bytes=12,
+            )
+            (out_dir / "station.status.lyft_nyc.jsonl").write_text(st_env.model_dump_json() + "\n", encoding="utf-8")
+            (out_dir / "raw.http_response.lyft_nyc.jsonl").write_text(raw_env.model_dump_json() + "\n", encoding="utf-8")
+            (out_dir / "vehicle.status.lyft_nyc.jsonl").write_text(
+                '{"schema_version":"1.0","record_type":"free_bike_status","system_id":"lyft_nyc","payload":{"bike_id":"b1"}}\n',
+                encoding="utf-8",
+            )
+
+            stats = read_files(cfg, [str(out_dir / "*.jsonl")])
+            self.assertEqual(stats.get("station_status"), 1)
+
+            corrupt_dir = cfg.storage.local_root / cfg.storage.bronze_bucket / "station_status" / "year=2026" / "month=11" / "day=10" / "hour=15"
+            corrupt_dir.mkdir(parents=True, exist_ok=True)
+            (corrupt_dir / "corrupt-empty.parquet").write_bytes(b"BAD")
+
+            silver_stats = process_dataset(cfg, "station_status", target_date="2026-11-10")
+            self.assertEqual(len(silver_stats["corrupt_files"]), 1)
+            self.assertEqual(silver_stats["silver_rows_written"], 1)
 
 
 if __name__ == "__main__":

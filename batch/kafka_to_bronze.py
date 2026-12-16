@@ -3,6 +3,7 @@ import argparse
 import glob
 import json
 import logging
+import os
 import signal
 import time
 import uuid
@@ -10,25 +11,34 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
-import os
+
+os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
+
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
-from batch.config import ALL_TOPICS, TOPIC_TO_DATASET, BatchConfig, load_config
+from batch.config import (
+    ALL_TOPICS,
+    LEGACY_TOPIC_TO_DATASET,
+    TOPIC_TO_DATASET,
+    BatchConfig,
+    load_config,
+)
 from batch.storage import ensure_local_layout, resolve_pyarrow_fs_and_path
 
 log = logging.getLogger("gbfs.batch.bronze")
 
-# Thiết lập mặc định để bật tính năng kiểm tra checksum khi đọc/ghi S3 (AWS SDK)
-os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
-os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
-
 RECORD_TYPE_TO_TOPIC = {
     "station_status": "station.status",
+    "station.status": "station.status",
     "station_information": "station.info",
     "weather_message": "weather",
 }
+
+KNOWN_TOPIC_PREFIXES = tuple(ALL_TOPICS) + tuple(LEGACY_TOPIC_TO_DATASET.keys())
+SKIPPED_FILE_PREFIXES = ("ingestion.dlq", "dlq.", "raw.http_response", "vehicle.status.")
 
 BRONZE_SCHEMA = pa.schema([
     pa.field("topic", pa.string()),
@@ -54,10 +64,12 @@ def _extract_record(raw: str, default_topic: str = "station.status", key: Option
         pass
 
     record_type = obj.get("record_type")
-    if record_type == "dlq":
+    if record_type in ("dlq", "raw_response", "free_bike_status"):
         return None, {}
+    if record_type == "station.status":
+        record_type = "station_status"
     topic = RECORD_TYPE_TO_TOPIC.get(record_type, default_topic)
-    dataset = TOPIC_TO_DATASET.get(topic, "station_status")
+    dataset = TOPIC_TO_DATASET.get(topic) or LEGACY_TOPIC_TO_DATASET.get(topic, "station_status")
     fetched_at = obj.get("fetched_at")
 
     part_dt = now
@@ -102,14 +114,14 @@ def flush_to_bronze(cfg: BatchConfig, dataset: str, rows: List[dict]) -> int:
 
 
 def read_files(cfg: BatchConfig, patterns: List[str]) -> Dict[str, int]:
-    """Đọc các file JSONL (bỏ qua file DLQ) và ghi xuống Bronze."""
+    """Đọc các file JSONL (bỏ qua file DLQ/raw) và ghi xuống Bronze."""
     buckets: Dict[str, List[dict]] = defaultdict(list)
     files = sorted({Path(p) for pat in patterns for p in (glob.glob(pat) or [pat]) if Path(p).is_file()})
     for path in files:
-        if path.name.startswith("ingestion.dlq"):
-            log.info("[Bronze] Bỏ qua file DLQ: %s", path)
+        if path.name.startswith(SKIPPED_FILE_PREFIXES):
+            log.info("[Bronze] Bỏ qua file DLQ/raw: %s", path)
             continue
-        default_topic = next((t for t in ALL_TOPICS if path.name.startswith(t)), "station.status")
+        default_topic = next((t for t in KNOWN_TOPIC_PREFIXES if path.name.startswith(t)), "station.status")
         with open(path, encoding="utf-8") as f:
             for line in f:
                 if line.strip():
@@ -121,7 +133,7 @@ def read_files(cfg: BatchConfig, patterns: List[str]) -> Dict[str, int]:
 
 def read_kafka(cfg: BatchConfig, bootstrap: str, topics: List[str], flush_sec: int) -> Dict[str, int]:
     """Nghe Kafka, gom lô ghi Bronze Parquet định kỳ kèm commit offset."""
-    from confluent_kafka import Consumer
+    from confluent_kafka import Consumer, KafkaError
 
     c = Consumer({
         "bootstrap.servers": bootstrap,
@@ -130,6 +142,7 @@ def read_kafka(cfg: BatchConfig, bootstrap: str, topics: List[str], flush_sec: i
         "enable.auto.commit": False,
     })
     c.subscribe(topics)
+    log.info("[Bronze] Đang nghe Kafka %s | topics=%s | backend=%s", bootstrap, topics, cfg.storage.backend)
 
     stop = False
 
@@ -147,12 +160,17 @@ def read_kafka(cfg: BatchConfig, bootstrap: str, topics: List[str], flush_sec: i
     try:
         while not stop:
             msg = c.poll(1.0)
-            if msg is not None and not msg.error():
-                val = msg.value().decode("utf-8", errors="replace")
-                key = msg.key().decode("utf-8", errors="replace") if msg.key() else None
-                ds, row = _extract_record(val, default_topic=msg.topic(), key=key)
-                if ds is not None:
-                    buffers[ds].append(row)
+            if msg is not None:
+                err = msg.error()
+                if err is not None:
+                    if err.code() != KafkaError._PARTITION_EOF:
+                        log.warning("[Bronze] Lỗi Kafka: %s", err)
+                else:
+                    val = msg.value().decode("utf-8", errors="replace")
+                    key = msg.key().decode("utf-8", errors="replace") if msg.key() else None
+                    ds, row = _extract_record(val, default_topic=msg.topic(), key=key)
+                    if ds is not None:
+                        buffers[ds].append(row)
 
             total_buf = sum(len(v) for v in buffers.values())
             if total_buf >= 2000 or (total_buf > 0 and time.monotonic() - last_flush >= flush_sec):
@@ -184,7 +202,6 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = load_config()
-     
     ensure_local_layout(cfg)
 
     if args.file:
