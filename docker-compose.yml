@@ -119,6 +119,38 @@ services:
     restart: "no"
 
   # ---------------------------------------------------------------------------
+  # Serving: thu chỉ số giám sát (Kafka offset/lag, chỉ số chu kỳ Speed) -> pipeline_metrics
+  # ---------------------------------------------------------------------------
+  serving-metrics:
+    build:
+      context: .
+      dockerfile: serving/Dockerfile
+    container_name: serving-metrics
+    working_dir: /app
+    depends_on:
+      kafka:
+        condition: service_healthy
+      serving-init:
+        condition: service_completed_successfully
+    environment:
+      PYTHONPATH: /app
+      CH_HOST: clickhouse
+      CH_PORT: 8123
+      CH_USER: ${CH_USER:-bigdata}
+      CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      SPARK_CHECKPOINT_DIR: /checkpoints
+      SPEED_METRICS_LOG: /app/speed/logs/metrics_log.jsonl
+      METRICS_INTERVAL_S: 15
+    volumes:
+      - .:/app:ro
+      - spark_checkpoints:/checkpoints:ro
+    command: [ "python", "-m", "serving.monitoring.metrics_exporter" ]
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
   # Spark speed layer
   # ---------------------------------------------------------------------------
   spark-speed:
@@ -182,9 +214,12 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?Thiếu TELEGRAM_CHAT_ID trong .env}
     ports:
       - "3000:3000"
+    # entrypoint.sh ghi sẵn TELEGRAM_CHAT_ID vào bản sao provisioning (chat ID dạng số làm Grafana 11 dừng)
+    entrypoint: [ "/bin/sh", "/etc/grafana/entrypoint.sh" ]
     volumes:
       - grafana_data:/var/lib/grafana
-      - ./serving/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./serving/grafana/entrypoint.sh:/etc/grafana/entrypoint.sh:ro
+      - ./serving/grafana/provisioning:/etc/grafana/provisioning-src:ro
       - ./serving/grafana/dashboards:/etc/grafana/dashboards
     networks:
       - kafka-docker_default

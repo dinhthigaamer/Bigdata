@@ -10,12 +10,15 @@ Serving Layer (`serving/`) sử dụng **ClickHouse 24.8** (cơ sở dữ liệu
 | :--- | :--- |
 | `serving/clickhouse/init/001_database.sql` | Tạo database `bigdata` (`CREATE DATABASE IF NOT EXISTS bigdata`). |
 | `serving/clickhouse/init/010_realtime.sql` | DDL 6 bảng phục vụ Speed Layer: `dim_station`, `station_latest`, `station_status_rt`, `station_flow_rt`, `alerts_log`, `weather_latest`. |
-| `serving/clickhouse/init/020_batch.sql` | DDL 2 bảng dự kiến cho Batch Layer: `station_flow_batch`, `batch_watermark` *(chưa có job Batch ghi vào)*. |
+| `serving/clickhouse/init/020_batch.sql` | DDL 2 bảng của Batch Layer: `station_flow_batch`, `batch_watermark` (ghi bởi `batch/gold_to_clickhouse.py`, BAT-T6). |
 | `serving/clickhouse/init/030_ml.sql` | DDL 3 bảng dự kiến cho ML Layer: `forecast_rt`, `station_cluster_batch`, `model_metrics` *(chưa có module ML)*. |
+| `serving/clickhouse/init/040_serving.sql` | Bảng và view của Serving: `station_district`, `v_dim_station`, `pipeline_metrics`, MV `station_flow_hourly_rt`, `v_batch_watermark`, Query fusion `v_station_flow_hourly(t_from, t_to)`. |
 | `serving/libs/ch_writer/ch_writer.py` | Thư viện `ClickHouseWriter` & hàm `apply_ddl()` dùng `clickhouse-connect` (HTTP port `8123`), retry exponential backoff, buffer & Spark `foreach_batch` helper. |
-| `serving/boostrap/load_dim_station.py` | Script nạp dữ liệu tĩnh ban đầu từ `./out/gbfs.station_information.citi-bike-nyc.jsonl` vào `bigdata.dim_station` (batch 2.000 dòng). |
+| `serving/boostrap/load_dim_station.py` | Nạp `static_data/*.jsonl` vào `bigdata.dim_station` (batch 2.000 dòng) rồi gán quận cho mọi trạm vào `station_district` (dùng `district.py`). |
+| `serving/monitoring/metrics_exporter.py` | Service `serving-metrics`: ghi Kafka offset/lag và chỉ số chu kỳ của Job A vào `pipeline_metrics` mỗi 15 giây. |
+| `serving/benchmark/bench_queries.py` | Đo thời gian truy vấn dashboard trên dữ liệu giả lập (database `bigdata_bench`), kết quả ở `docs/serving_benchmark.md`. |
 | `serving/boostrap/reset_db.py` | Công cụ CLI drop bảng/database và chạy lại DDL khi cần reset môi trường. |
-| `serving/dockerfile` | Build image cho container `serving-init` (tự động áp DDL và nạp `dim_station`). |
+| `serving/Dockerfile` | Build image cho container `serving-init` (tự động áp DDL và nạp `dim_station`). |
 | `serving/tests/mock_bikeshare.py` | Công cụ mô phỏng sinh dữ liệu nhất quán cho cả 6 bảng realtime (`--from-dim` hoặc tạo mới) để kiểm thử Grafana dashboard. |
 
 ---
@@ -33,15 +36,26 @@ Serving Layer (`serving/`) sử dụng **ClickHouse 24.8** (cơ sở dữ liệu
 | `alerts_log` | `MergeTree` | `toYYYYMM(ts)` | `(system_id, ts, station_id)` | `TTL ts + 90 DAY DELETE` | Speed `status_stream` (`ClickHouseSink.write_alerts`) |
 | `weather_latest` | `ReplacingMergeTree(fetch_time)` | `toYYYYMM(time)` | `(location_id, data_type, time)` | - | Speed `weather_stream` (`ClickHouseSink.write_weather_latest`) |
 
-### 2.2. Nhóm bảng Batch & ML — Chỉ mới có DDL (`020_batch.sql`, `030_ml.sql`)
+### 2.2. Nhóm bảng Batch & ML (`020_batch.sql`, `030_ml.sql`)
 
 | Bảng | Engine | Partition & `ORDER BY` | Trạng thái triển khai |
 | :--- | :--- | :--- | :--- |
-| `station_flow_batch` | `ReplacingMergeTree(computed_at)` | `PARTITION BY toYYYYMM(hour_ts)`, `ORDER BY (system_id, station_id, hour_ts)` | **Chưa có writer** (đã có `ClickHouseWriter.write_flow_batch()`). |
-| `batch_watermark` | `ReplacingMergeTree(updated_at)` | `ORDER BY (job_name, system_id)` | **Chưa có writer** (đã có `get_watermark()` / `set_watermark()`). |
+| `station_flow_batch` | `ReplacingMergeTree(computed_at)` | `PARTITION BY toYYYYMM(hour_ts)`, `ORDER BY (system_id, station_id, hour_ts)` | `batch/gold_to_clickhouse.py` (BAT-T6) qua `ClickHouseWriter.write_flow_batch()`. |
+| `batch_watermark` | `ReplacingMergeTree(updated_at)` | `ORDER BY (job_name, system_id)` | `batch/gold_to_clickhouse.py` (BAT-T6): mốc T = giờ cuối đã tính + 1 giờ, theo từng `system_id`. |
 | `forecast_rt` | `ReplacingMergeTree(forecast_ts)` | `PARTITION BY toYYYYMMDD(target_ts)`, `ORDER BY (system_id, station_id, target_ts, horizon_min, model_name)`, `TTL 7 DAY` | **Chưa có module ML**. |
 | `station_cluster_batch` | `ReplacingMergeTree(computed_at)` | `ORDER BY (system_id, run_id, station_id)` | **Chưa có module ML**. |
 | `model_metrics` | `MergeTree` | `ORDER BY (model_name, system_id, metric_name, evaluated_at)` | **Chưa có module ML**. |
+
+### 2.3. Bảng và view của Serving (`040_serving.sql`)
+
+| Đối tượng | Loại | Vai trò |
+| :--- | :--- | :--- |
+| `station_district` | `ReplacingMergeTree(updated_at)` | Quận của từng trạm (tách khỏi `dim_station` vì Speed cũng ghi `dim_station`). |
+| `v_dim_station` | View | `dim_station FINAL` ghép quận, dùng cho dashboard. |
+| `pipeline_metrics` | `MergeTree`, TTL 30 ngày | Chỉ số giám sát: Kafka offset/lag, chỉ số chu kỳ Job A, kết quả đo truy vấn. |
+| `station_flow_hourly_rt` + `mv_station_flow_hourly_rt` | `AggregatingMergeTree` + MV | Gộp `station_flow_rt` theo giờ khi insert (nhanh hơn 23 lần cho biểu đồ 7 ngày). |
+| `v_batch_watermark` | View | Mốc T mới nhất theo từng hệ thống. |
+| `v_station_flow_hourly(t_from, t_to)` | View có tham số | Query fusion: Batch view trước mốc T, Real-time view từ mốc T. |
 
 ---
 
