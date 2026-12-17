@@ -113,7 +113,6 @@ class ClickHouseWriter:
         """Ghi list[dict]. Cột lạ -> lỗi; cột thiếu -> dùng DEFAULT của bảng."""
         if not rows:
             return 0
-        print(self.table_columns(table))
         valid = set(self.table_columns(table))
         cols = list(rows[0].keys())
         unknown = [c for c in cols if c not in valid]
@@ -203,7 +202,7 @@ class ClickHouseWriter:
 def apply_ddl(ddl_dir: str | Path, config: ClickHouseConfig | None = None) -> None:
     """Áp DDL thủ công (khi volume đã tồn tại, init script của Docker không chạy lại)."""
     cfg = config or ClickHouseConfig.from_env()
-    print(cfg)
+    log.info("Áp DDL lên %s:%s", cfg.host, cfg.port)
 
     try:
         client = clickhouse_connect.get_client(

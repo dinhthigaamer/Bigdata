@@ -1,20 +1,54 @@
 # Serving layer
 
-**`/serving/clickhouse/init`**: Khởi tạo các bảng khi hệ thống bắt đầu chạy, các bên vào bảng tương ứng với layer của mình để kiểm tra Schema
+Lưu Batch view và Real-time view trong ClickHouse, ghép chúng bằng Query fusion, phục vụ dashboard Grafana
+và cảnh báo Telegram. Báo cáo chi tiết: [`docs/report_serving.md`](../docs/report_serving.md).
 
-**`/serving/grafana`**: Cấu hình cho Grafana
+| Thư mục | Nội dung |
+|---|---|
+| `clickhouse/init/` | DDL (`010_realtime`, `020_batch`, `030_ml`, `040_serving`). Các layer khác xem schema bảng của mình ở đây |
+| `libs/ch_writer/` | Thư viện ghi ClickHouse dùng chung (retry, buffer, Spark `foreachBatch`, watermark) |
+| `boostrap/` | `load_dim_station.py` (nạp trạm và gán quận), `district.py`, `reset_db.py` |
+| `monitoring/metrics_exporter.py` | Thu Kafka offset/lag và chỉ số chu kỳ của Job A vào `pipeline_metrics` |
+| `benchmark/bench_queries.py` | Đo thời gian truy vấn dashboard trên dữ liệu giả lập (database `bigdata_bench`) |
+| `grafana/` | Datasource, 5 dashboard, cảnh báo Telegram, `entrypoint.sh` |
+| `tests/` | `test_serving_units.py` (không cần ClickHouse), `mock_bikeshare.py` (sinh dữ liệu giả cho dashboard) |
 
-**`/serving/ch_writer`**: Thư viện để ghi clickhouse, dùng cho các layer khác.
-
-# Khởi tạo serving layer:
+## Chạy
 
 ```bash
-# 1. Nếu volume đã tồn tại: áp DDL thủ công
-pip install -r serving/libs/ch_writer/requirements.txt
-python -m serving.libs.ch_writer.ch_writer ../clickhouse/init
+docker compose up -d            # ClickHouse, serving-init (DDL + dim_station), serving-metrics, Grafana...
+# Grafana: http://localhost:3000 (GF_USER / GF_PASSWORD trong .env, mặc định admin/admin)
+# .env cần TELEGRAM_BOT_TOKEN và TELEGRAM_CHAT_ID
+```
 
-# 2. Load dữ liệu tĩnh vào bảng dim_station:
+Chạy tay từ thư mục gốc repo (cần `pip install -r serving/requirements.txt`):
+
+```bash
+# Áp DDL (khi volume ClickHouse đã tồn tại, init script của Docker không chạy lại)
+python -m serving.libs.ch_writer.ch_writer serving/clickhouse/init
+
+# Nạp dim_station từ static_data/*.jsonl và gán quận cho mọi trạm
 python -m serving.boostrap.load_dim_station
+python -m serving.boostrap.load_dim_station --districts-only   # chỉ gán quận (trạm mới do Speed ghi vào)
+
+# Thu chỉ số giám sát một lần (bình thường do service serving-metrics chạy liên tục)
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092 python -m serving.monitoring.metrics_exporter --once
+
+# Đo truy vấn: sinh 4.000 trạm x 7 ngày vào bigdata_bench, ghi kết quả và đẩy lên dashboard Giám sát
+python -m serving.benchmark.bench_queries --stations 4000 --days 7 --out docs/serving_benchmark.md --publish
+python -m serving.benchmark.bench_queries --drop                # xóa database bench
+
+# Test
+python -m pytest serving/tests/test_serving_units.py -q
+```
+
+## Query fusion
+
+```sql
+-- Trước mốc T: Batch view. Từ mốc T: Real-time view. Cột source cho biết dòng lấy từ đâu.
+SELECT hour_ts, source, sum(bikes_out) AS rentals
+FROM bigdata.v_station_flow_hourly(t_from = '2026-12-10 00:00:00', t_to = '2026-12-17 00:00:00')
+GROUP BY hour_ts, source ORDER BY hour_ts;
 ```
 
 # Hướng Dẫn Nhanh Grafana & ClickHouse
