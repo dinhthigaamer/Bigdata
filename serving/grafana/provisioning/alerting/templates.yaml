@@ -1,0 +1,14 @@
+apiVersion: 1
+# Nội dung tin Telegram (contactpoints.yaml dùng {{ template "telegram.alert" . }}, parse_mode HTML).
+templates:
+  - orgId: 1
+    name: telegram.alert
+    template: |
+      {{ define "telegram.alert" -}}
+      {{ if eq .Status "firing" }}🚨 <b>CẢNH BÁO</b>{{ else }}✅ <b>ĐÃ TRỞ LẠI BÌNH THƯỜNG</b>{{ end }} ({{ len .Alerts }})
+      {{ range .Alerts }}
+      <b>{{ .Labels.alertname }}</b>{{ with .Labels.system_id }} · {{ . }}{{ end }}
+      {{ with .Annotations.summary }}{{ . }}
+      {{ end }}Mức: {{ .Labels.severity }} · từ {{ .StartsAt.Format "15:04 02/01/2006" }} UTC
+      {{ end }}
+      {{- end }}
