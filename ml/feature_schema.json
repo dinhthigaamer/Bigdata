@@ -1,0 +1,241 @@
+{
+  "schema_version": "1.0.0",
+  "task_id": "ML-1",
+  "description": "Schema đặc trưng ML dự báo số xe khả dụng theo trạm (độ phân giải 5 phút), đồng bộ với bảng Gold forecast_features (BAT-T6).",
+  "resolution": {
+    "bucket_minutes": 5,
+    "timezone": "UTC",
+    "timestamp_column": "feature_ts",
+    "partition_column": "event_date",
+    "causal_guarantee": "Mọi đặc trưng tại feature_ts chỉ sử dụng dữ liệu có timestamp <= feature_ts (as-of backward)."
+  },
+  "identifiers": [
+    {
+      "name": "system_id",
+      "dtype": "string",
+      "nullable": false,
+      "description": "Mã hệ thống xe đạp công cộng (ví dụ: bluebikes, citibike)."
+    },
+    {
+      "name": "station_id",
+      "dtype": "string",
+      "nullable": false,
+      "description": "Mã định danh trạm."
+    },
+    {
+      "name": "location_id",
+      "dtype": "string",
+      "nullable": false,
+      "description": "Mã khu vực thời tiết ánh xạ từ system_id (SYSTEM_TO_LOCATION)."
+    },
+    {
+      "name": "event_date",
+      "dtype": "string",
+      "format": "YYYY-MM-DD",
+      "nullable": false,
+      "description": "Ngày sự kiện theo UTC, dùng để phân vùng dữ liệu."
+    },
+    {
+      "name": "feature_ts",
+      "dtype": "timestamp[us, tz=UTC]",
+      "nullable": false,
+      "description": "Mốc thời gian lưới 5 phút (floor('5min') của last_reported)."
+    }
+  ],
+  "features": [
+    {
+      "name": "bikes_available",
+      "group": "station_state",
+      "dtype": "float64",
+      "nullable": false,
+      "computation": "Giá trị bikes_available mới nhất trong bucket 5 phút của (system_id, station_id) tại feature_ts."
+    },
+    {
+      "name": "docks_available",
+      "group": "station_state",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "Giá trị docks_available mới nhất trong bucket 5 phút."
+    },
+    {
+      "name": "ebikes_available",
+      "group": "station_state",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "Giá trị ebikes_available mới nhất trong bucket 5 phút."
+    },
+    {
+      "name": "capacity",
+      "group": "station_state",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "Sức chứa trạm từ bản ghi station_info mới nhất (theo updated_at) cho (system_id, station_id)."
+    },
+    {
+      "name": "occupancy_rate",
+      "group": "station_state",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "bikes_available / capacity (null nếu capacity <= 0 hoặc null)."
+    },
+    {
+      "name": "lag_5m_bikes",
+      "group": "lags",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "merge_asof backward bikes_available tại feature_ts - 5 phút (tolerance = 10 phút)."
+    },
+    {
+      "name": "lag_15m_bikes",
+      "group": "lags",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "merge_asof backward bikes_available tại feature_ts - 15 phút (tolerance = 15 phút)."
+    },
+    {
+      "name": "lag_30m_bikes",
+      "group": "lags",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "merge_asof backward bikes_available tại feature_ts - 30 phút (tolerance = 20 phút)."
+    },
+    {
+      "name": "lag_60m_bikes",
+      "group": "lags",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "merge_asof backward bikes_available tại feature_ts - 60 phút (tolerance = 30 phút)."
+    },
+    {
+      "name": "delta_15m_bikes",
+      "group": "deltas_and_rolling",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "bikes_available - lag_15m_bikes."
+    },
+    {
+      "name": "delta_30m_bikes",
+      "group": "deltas_and_rolling",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "bikes_available - lag_30m_bikes."
+    },
+    {
+      "name": "rolling_mean_30m_bikes",
+      "group": "deltas_and_rolling",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "Trung bình các giá trị khác null của [bikes_available, lag_5m_bikes, lag_15m_bikes, lag_30m_bikes]."
+    },
+    {
+      "name": "hour_utc",
+      "group": "time_features",
+      "dtype": "int32",
+      "range": [0, 23],
+      "nullable": false,
+      "computation": "feature_ts.dt.hour"
+    },
+    {
+      "name": "minute_utc",
+      "group": "time_features",
+      "dtype": "int32",
+      "range": [0, 55],
+      "nullable": false,
+      "computation": "feature_ts.dt.minute"
+    },
+    {
+      "name": "day_of_week",
+      "group": "time_features",
+      "dtype": "int32",
+      "range": [0, 6],
+      "nullable": false,
+      "computation": "feature_ts.dt.dayofweek (0 = Thứ Hai, 6 = Chủ Nhật)."
+    },
+    {
+      "name": "is_weekend",
+      "group": "time_features",
+      "dtype": "int32",
+      "values": [0, 1],
+      "nullable": false,
+      "computation": "1 nếu day_of_week >= 5, ngược lại 0."
+    },
+    {
+      "name": "sin_hour",
+      "group": "time_features",
+      "dtype": "float64",
+      "range": [-1.0, 1.0],
+      "nullable": false,
+      "computation": "sin(2 * pi * (hour_utc + minute_utc / 60.0) / 24.0)"
+    },
+    {
+      "name": "cos_hour",
+      "group": "time_features",
+      "dtype": "float64",
+      "range": [-1.0, 1.0],
+      "nullable": false,
+      "computation": "cos(2 * pi * (hour_utc + minute_utc / 60.0) / 24.0)"
+    },
+    {
+      "name": "temperature_2m",
+      "group": "weather_features",
+      "dtype": "float64",
+      "unit": "°C",
+      "nullable": true,
+      "computation": "merge_asof backward theo location_id tại feature_ts (ưu tiên data_type='observed', tolerance = 90 phút)."
+    },
+    {
+      "name": "relative_humidity_2m",
+      "group": "weather_features",
+      "dtype": "float64",
+      "unit": "%",
+      "nullable": true,
+      "computation": "merge_asof backward theo location_id tại feature_ts (tolerance = 90 phút)."
+    },
+    {
+      "name": "precipitation",
+      "group": "weather_features",
+      "dtype": "float64",
+      "unit": "mm",
+      "nullable": true,
+      "computation": "merge_asof backward theo location_id tại feature_ts (tolerance = 90 phút)."
+    },
+    {
+      "name": "wind_speed_10m",
+      "group": "weather_features",
+      "dtype": "float64",
+      "unit": "km/h",
+      "nullable": true,
+      "computation": "merge_asof backward theo location_id tại feature_ts (tolerance = 90 phút)."
+    },
+    {
+      "name": "weather_code",
+      "group": "weather_features",
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "Mã thời tiết WMO, merge_asof backward theo location_id tại feature_ts (tolerance = 90 phút)."
+    }
+  ],
+  "targets": [
+    {
+      "name": "label_bikes_15m",
+      "horizon_minutes": 15,
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "merge_asof backward bikes_available tại feature_ts + 15 phút (tolerance = 10 phút)."
+    },
+    {
+      "name": "label_bikes_30m",
+      "horizon_minutes": 30,
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "merge_asof backward bikes_available tại feature_ts + 30 phút (tolerance = 15 phút)."
+    },
+    {
+      "name": "label_bikes_60m",
+      "horizon_minutes": 60,
+      "dtype": "float64",
+      "nullable": true,
+      "computation": "merge_asof backward bikes_available tại feature_ts + 60 phút (tolerance = 20 phút)."
+    }
+  ]
+}
