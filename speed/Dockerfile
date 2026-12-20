@@ -22,7 +22,9 @@ RUN printf "/opt/spark/python\n/opt/spark/python/lib/py4j-0.10.9.7-src.zip\n" \
     > /usr/local/lib/python3.11/site-packages/spark.pth
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --default-timeout=300 --retries=5 -r /app/requirements.txt
+# pyspark/py4j trong requirements.txt gốc (4.x) sẽ đè Spark 3.5.3 của image -> bỏ qua
+RUN grep -viE '^(pyspark|py4j)==' /app/requirements.txt > /tmp/req.txt \
+    && pip install --no-cache-dir --default-timeout=300 --retries=5 -r /tmp/req.txt
 
 # Pre-download Kafka SQL connector and transitive JARs into /opt/spark-jars
 RUN python -c "from pyspark.sql import SparkSession; s = SparkSession.builder.master('local[1]').config('spark.jars.packages', 'org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3').getOrCreate(); s.stop()" \
