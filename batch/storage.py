@@ -102,7 +102,172 @@ def parse_envelope_compat(raw: Union[dict, str, bytes]):
     return parse_envelope(obj)
 
 
-def read_parquet_table_safe(fs: pafs.FileSystem, fpath: str) -> Optional[pa.Table]:
+_WEATHER_OPTIONAL_COLS = (
+    "temperature_2m",
+    "relative_humidity_2m",
+    "precipitation",
+    "rain",
+    "snowfall",
+    "wind_speed_10m",
+    "wind_direction_10m",
+    "wind_gusts_10m",
+    "visibility",
+    "weather_code",
+)
+_WEATHER_ALLOWED_KEYS = frozenset({
+    "location_id", "latitude", "longitude", "time", "fetch_time",
+    "data_type", "source", "interval", *_WEATHER_OPTIONAL_COLS,
+})
+
+
+def _parse_utc_dt(value: Any, *, allow_none: bool = False) -> Optional[datetime]:
+    if value is None or isinstance(value, bool):
+        if allow_none:
+            return None
+        raise ValueError("thiếu timestamp")
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, (int, float)):
+        if value <= 86400:
+            if allow_none:
+                return None
+            raise ValueError(f"timestamp không hợp lệ: {value}")
+        dt = datetime.fromtimestamp(value, tz=timezone.utc)
+    else:
+        s = str(value)
+        if not s:
+            if allow_none:
+                return None
+            raise ValueError("timestamp rỗng")
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _require_nonneg_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} không hợp lệ: {val}")
+    n = int(val)
+    if n < 0:
+        raise ValueError(f"{name} phải >= 0: {n}")
+    return n
+
+
+def _optional_nonneg_int(val: Any, name: str) -> Optional[int]:
+    if val is None:
+        return None
+    return _require_nonneg_int(val, name)
+
+
+def parse_silver_row_fast(dataset: str, raw_envelope: str) -> dict:
+    """Parse nhanh envelope JSON và kiểm tra schema tương đương Pydantic cho Bronze -> Silver/DQ."""
+    obj = json.loads(raw_envelope)
+    if not isinstance(obj, dict):
+        raise ValueError("envelope phải là JSON object")
+
+    schema_ver = obj.get("schema_version", "1.0")
+    if str(schema_ver).split(".")[0] != "1":
+        raise ValueError(f"schema_version không hỗ trợ: {schema_ver}")
+
+    record_type = obj.get("record_type")
+    if record_type == "station.status":
+        record_type = "station_status"
+
+    p = obj.get("payload")
+    if not isinstance(p, dict):
+        raise ValueError("thiếu payload object")
+
+    fetched_at = _parse_utc_dt(obj.get("fetched_at"), allow_none=True)
+
+    if dataset == "station_status":
+        if record_type != "station_status":
+            raise ValueError(f"record_type không khớp: {record_type}")
+        lr = _parse_utc_dt(p.get("last_reported"), allow_none=True)
+        if lr is None:
+            raise ValueError("missing_last_reported")
+        snap = _parse_utc_dt(p["snapshot_ts"])
+        ingest_ts = _parse_utc_dt(p["ingest_ts"])
+        return {
+            "system_id": str(p["system_id"]),
+            "station_id": str(p["station_id"]),
+            "snapshot_ts": snap,
+            "last_reported": lr,
+            "num_bikes_available": _require_nonneg_int(p["num_bikes_available"], "num_bikes_available"),
+            "num_bikes_disabled": _require_nonneg_int(p.get("num_bikes_disabled", 0), "num_bikes_disabled"),
+            "num_docks_available": _require_nonneg_int(p.get("num_docks_available", 0), "num_docks_available"),
+            "num_docks_disabled": _require_nonneg_int(p.get("num_docks_disabled", 0), "num_docks_disabled"),
+            "num_ebikes_available": _optional_nonneg_int(p.get("num_ebikes_available"), "num_ebikes_available"),
+            "is_installed": bool(p["is_installed"]),
+            "is_renting": bool(p["is_renting"]),
+            "is_returning": bool(p["is_returning"]),
+            "source_version": str(p["source_version"]),
+            "ingest_ts": ingest_ts,
+            "fetched_at": fetched_at,
+            "event_date": lr.strftime("%Y-%m-%d"),
+        }
+
+    if dataset == "station_information":
+        if record_type != "station_information":
+            raise ValueError(f"record_type không khớp: {record_type}")
+        upd = _parse_utc_dt(p["updated_at"])
+        short = p.get("short_name")
+        cap = p.get("capacity")
+        rid = p.get("region_id")
+        return {
+            "system_id": str(p["system_id"]),
+            "station_id": str(p["station_id"]),
+            "name": str(p["name"]),
+            "short_name": None if short is None else str(short),
+            "lat": float(p["lat"]),
+            "lon": float(p["lon"]),
+            "capacity": None if cap is None else int(cap),
+            "region_id": None if rid is None else str(rid),
+            "is_charging": bool(p.get("is_charging", False)),
+            "source_version": str(p["source_version"]),
+            "updated_at": upd,
+            "fetched_at": fetched_at,
+            "event_date": upd.strftime("%Y-%m-%d"),
+        }
+
+    if dataset == "weather":
+        if record_type != "weather_message":
+            raise ValueError(f"record_type không khớp: {record_type}")
+        extra = set(p.keys()) - _WEATHER_ALLOWED_KEYS
+        if extra:
+            raise ValueError(f"trường thời tiết không hợp lệ: {sorted(extra)}")
+        data_type = p.get("data_type")
+        if data_type not in ("observed", "forecast"):
+            raise ValueError(f"data_type không hợp lệ: {data_type}")
+        source = p.get("source", "open_meteo")
+        if source != "open_meteo":
+            raise ValueError(f"source không hợp lệ: {source}")
+        tm = _parse_utc_dt(p["time"])
+        fetch_time = _parse_utc_dt(p["fetch_time"])
+        row = {
+            "location_id": str(p["location_id"]),
+            "latitude": float(p["latitude"]),
+            "longitude": float(p["longitude"]),
+            "time": tm,
+            "fetch_time": fetch_time,
+            "data_type": data_type,
+            "source": source,
+            "interval": int(p["interval"]),
+            "fetched_at": fetched_at,
+            "event_date": tm.strftime("%Y-%m-%d"),
+        }
+        for col in _WEATHER_OPTIONAL_COLS:
+            row[col] = p.get(col)
+        return row
+
+    raise ValueError(f"dataset không hợp lệ: {dataset}")
+
+
+def read_parquet_table_safe(
+    fs: pafs.FileSystem,
+    fpath: str,
+    columns: Optional[List[str]] = None,
+) -> Optional[pa.Table]:
     """Đọc 1 file Parquet an toàn; trả về None nếu file rỗng hoặc hỏng."""
     try:
         info = fs.get_file_info(fpath)
@@ -113,7 +278,7 @@ def read_parquet_table_safe(fs: pafs.FileSystem, fpath: str) -> Optional[pa.Tabl
         log.debug("Không lấy được metadata của %s: %s", fpath, e)
 
     try:
-        return pq.read_table(fpath, filesystem=fs)
+        return pq.read_table(fpath, filesystem=fs, columns=columns)
     except (pa.ArrowException, OSError) as e:
         log.error("File parquet hỏng/không đọc được, bỏ qua: %s (%s)", fpath, str(e).splitlines()[0][:200])
         return None

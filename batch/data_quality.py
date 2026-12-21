@@ -1,11 +1,13 @@
 """BAT-T4: Báo cáo chất lượng dữ liệu hằng ngày (schema, trùng lặp, lỗ hổng trạm và thời tiết)."""
 import argparse
+import gc
 import json
 import logging
+import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import pandas as pd
 import pyarrow as pa
@@ -15,6 +17,7 @@ import pyarrow.parquet as pq
 from batch.config import (
     ALL_DATASETS,
     OFFLINE_STATION_MINUTES,
+    SILVER_CHUNK_SIZE,
     SYSTEM_TO_LOCATION,
     WEATHER_SLOTS_PER_DAY,
     BatchConfig,
@@ -24,15 +27,10 @@ from batch.storage import (
     ensure_local_layout,
     list_date_partitions,
     list_parquet_files,
-    parse_envelope_compat,
+    parse_silver_row_fast,
     read_parquet_dir,
     read_parquet_table_safe,
     resolve_pyarrow_fs_and_path,
-)
-from common.envelope import (
-    StationInfoEnvelope,
-    StationStatusEnvelope,
-    WeatherEnvelope,
 )
 
 log = logging.getLogger("gbfs.batch.dq")
@@ -64,29 +62,13 @@ def _resolve_target_date(cfg: BatchConfig, requested_date: Optional[str]) -> str
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def _extract_dedup_key(dataset: str, env) -> Tuple[tuple, Optional[str]]:
-    """Validate khớp loại envelope và trả về (khóa khử trùng, event_date UTC)."""
-    p = env.payload
+def _dedup_key_from_row(dataset: str, row: dict) -> tuple:
     if dataset == "station_status":
-        if not isinstance(env, StationStatusEnvelope):
-            raise ValueError(f"record_type không khớp: {env.record_type}")
-        if p.last_reported is None:
-            raise ValueError("missing_last_reported")
-        lr = p.last_reported.astimezone(timezone.utc)
-        return (p.system_id, p.station_id, lr.isoformat()), lr.strftime("%Y-%m-%d")
-
+        return (sys.intern(row["system_id"]), sys.intern(row["station_id"]), int(row["last_reported"].timestamp()))
     if dataset == "station_information":
-        if not isinstance(env, StationInfoEnvelope):
-            raise ValueError(f"record_type không khớp: {env.record_type}")
-        ev_date = p.updated_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
-        return (p.system_id, p.station_id, ev_date), ev_date
-
+        return (sys.intern(row["system_id"]), sys.intern(row["station_id"]), row["event_date"])
     if dataset == "weather":
-        if not isinstance(env, WeatherEnvelope):
-            raise ValueError(f"record_type không khớp: {env.record_type}")
-        tm = p.time.astimezone(timezone.utc)
-        return (p.location_id, tm.isoformat()), tm.strftime("%Y-%m-%d")
-
+        return (sys.intern(row["location_id"]), int(row["time"].timestamp()))
     raise ValueError(f"dataset không hợp lệ: {dataset}")
 
 
@@ -110,28 +92,34 @@ def _inspect_dataset_for_date(cfg: BatchConfig, dataset: str, target_date: str) 
     seen_keys = set()
     errors: Counter = Counter()
 
-    for fpath in bronze_files:
-        tbl = read_parquet_table_safe(b_fs, fpath)
+    for idx, fpath in enumerate(bronze_files, start=1):
+        tbl = read_parquet_table_safe(b_fs, fpath, columns=["raw_envelope"])
         if tbl is None:
             errors["corrupt_parquet_file"] += 1
             continue
-        for row in tbl.to_pylist():
-            bronze_rows += 1
-            raw = row.get("raw_envelope") or ""
-            try:
-                env = parse_envelope_compat(raw)
-                key, ev_date = _extract_dedup_key(dataset, env)
-                schema_valid_rows += 1
-                if ev_date and ev_date != target_date:
-                    cross_date_rows += 1
-                if key in seen_keys:
-                    duplicate_count += 1
-                else:
-                    seen_keys.add(key)
-            except Exception as exc:
-                schema_invalid_rows += 1
-                reason = str(exc).splitlines()[0][:120]
-                errors[reason] += 1
+        for batch in tbl.to_batches(max_chunksize=SILVER_CHUNK_SIZE):
+            for raw_val in batch.column(0).to_pylist():
+                bronze_rows += 1
+                raw = raw_val or ""
+                try:
+                    clean = parse_silver_row_fast(dataset, raw)
+                    key = _dedup_key_from_row(dataset, clean)
+                    ev_date = clean["event_date"]
+                    schema_valid_rows += 1
+                    if ev_date and ev_date != target_date:
+                        cross_date_rows += 1
+                    if key in seen_keys:
+                        duplicate_count += 1
+                    else:
+                        seen_keys.add(key)
+                except Exception as exc:
+                    schema_invalid_rows += 1
+                    reason = (str(exc).splitlines() or [type(exc).__name__])[0][:120]
+                    errors[reason] += 1
+        if idx % 20 == 0:
+            log.info("[DQ:%s:%s] Tiến độ %d/%d file | rows=%d", target_date, dataset, idx, len(bronze_files), bronze_rows)
+    seen_keys.clear()
+    gc.collect()
 
     s_fs, s_root = resolve_pyarrow_fs_and_path(cfg, "silver", dataset, f"date={target_date}")
     silver_df = read_parquet_dir(s_fs, s_root)

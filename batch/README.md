@@ -14,7 +14,7 @@
 - Thay `minio/minio` & `minio/mc` bằng `SeaweedFS 3.71` làm S3 store mặc định và bật cờ checksum AWS (`when_required`) trong `config.py`/`kafka_to_bronze.py` để tránh lỗi đọc/ghi Parquet trên SeaweedFS.
 - Thêm chế độ `STORAGE_BACKEND=local` (PyArrow/Pandas) bên cạnh `s3a` để chạy & kiểm thử cục bộ không cần dựng Docker.
 - Đồng bộ topic Kafka sang `station.status`, `station.info`, `weather` (vẫn hỗ trợ đọc file `gbfs.*.jsonl` cũ), bổ sung map `system_id` NYC mới (`lyft_nyc`, `bird-new-york`, `lime_new_york`, `veo-nyc`, `veo-nyq`) và đặt ngưỡng lọc xe tải `TRUCK_DELTA_THRESHOLD=8`.
-- Bổ sung `parse_envelope_compat` trong `storage.py` và `read_parquet_table_safe` để không gãy pipeline khi gặp lỗi gõ `record_type="station.status"` ở `main` hoặc file Bronze rỗng.
+- Bổ sung `parse_envelope_compat`, `parse_silver_row_fast` và `read_parquet_table_safe` trong `storage.py`; xử lý cuốn chiếu theo chunk (`SILVER_CHUNK_SIZE`) và nâng cỡ lô ghi Bronze (`BRONZE_BATCH_SIZE`) để giảm RAM/file nhỏ khi chạy dữ liệu lớn.
 
 ## 3. Biến môi trường cấu hình
 
@@ -23,6 +23,8 @@
 | `STORAGE_BACKEND` | `local` | Chọn nơi lưu Parquet: `local` (`./data`) hoặc `s3a` (SeaweedFS/S3). |
 | `S3_ENDPOINT` | `http://localhost:8333` | Địa chỉ S3 API (SeaweedFS mặc định cổng 8333). |
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Địa chỉ Kafka cho Job C. |
+| `BRONZE_BATCH_SIZE` | `25000` | Ngưỡng gom lô bản ghi mỗi lần ghi file Parquet ở Job C. |
+| `SILVER_CHUNK_SIZE` | `50000` | Cỡ chunk khi đọc/dedup Bronze → Silver & Data Quality để giới hạn RAM. |
 | `TRUCK_DELTA_THRESHOLD` | `8` | Ngưỡng biến thiên xe (`|ΔBikes| > 8`) lọc nhiễu xe tải điều phối. |
 | `OFFLINE_STATION_MINUTES` | `5` | Ngưỡng coi trạm mất kết nối trong báo cáo chất lượng. |
 | `FEATURE_BUCKET_MINUTES` | `5` | Chu kỳ lưới thời gian (phút) cho bảng `forecast_features`. |
