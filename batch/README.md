@@ -1,4 +1,4 @@
-# Tầng Batch (`batch/`) — BAT-T1 → BAT-T6
+# Tầng Batch (`batch/`) — BAT-T1 → BAT-T7
 
 ## 1. Đã làm (theo tuần)
 
@@ -8,6 +8,7 @@
 - **BAT-T4 (`data_quality.py`, `dags/daily_batch_dag.py`):** Xuất báo cáo chất lượng dữ liệu hằng ngày (`gold/dq_reports/date=YYYY-MM-DD/`) và DAG Airflow `gbfs_daily_batch_pipeline` chạy 00:15 UTC (`wait_for_bronze_partition >> bronze_to_silver >> data_quality_report >> silver_to_gold >> forecast_features >> gold_to_clickhouse`).
 - **BAT-T5 (`silver_to_gold.py`):** Tổng hợp Silver → Gold `station_hourly` (lượt thuê/trả có lọc xe tải `|ΔBikes| > 8`, min/max/avg xe, độ lấp đầy, phút 0 xe/0 dock, tỷ lệ xe điện, nối bước qua ranh giới 00:00 UTC) và bảng `station_profile_24h` (`h00`..`h23`).
 - **BAT-T6 (`forecast_features.py`, `gold_to_clickhouse.py`):** Tạo bảng đặc trưng ML 5 phút `gold/forecast_features/` (lag 5/15/30/60p, thời tiết as-of backward chống rò rỉ tương lai, nhãn 15/30/60p) và đẩy Batch View `station_flow_batch` + mốc T `batch_watermark` vào ClickHouse.
+- **BAT-T7 (`bench_batch.py`, `BENCHMARK.md`, `storage.py`):** Tối ưu gộp file Parquet nhỏ theo giờ (`compact_bronze_day`), ghi partition nguyên tử xóa file cũ thừa (`write_parquet_partition_atomic`), đo thời gian toàn DAG trên dữ liệu tích lũy và kiểm chứng chạy lại idempotent.
 
 ## 2. Điều chỉnh chính so với kế hoạch (`plan_4_person.xlsx`)
 

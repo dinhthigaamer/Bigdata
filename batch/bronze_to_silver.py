@@ -7,13 +7,11 @@ import re
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.fs as pafs
-import pyarrow.parquet as pq
 
 from batch.config import ALL_DATASETS, SILVER_CHUNK_SIZE, BatchConfig, load_config
 from batch.storage import (
@@ -22,6 +20,7 @@ from batch.storage import (
     parse_silver_row_fast,
     read_parquet_table_safe,
     resolve_pyarrow_fs_and_path,
+    write_parquet_partition_atomic,
 )
 
 log = logging.getLogger("gbfs.batch.silver")
@@ -149,9 +148,7 @@ def _write_pending_silver(
                 tables.insert(0, prev_tbl)
         merged_tbl, removed = _compact_tables(tables, dataset)
         removed_total += removed
-        if isinstance(s_fs, pafs.LocalFileSystem):
-            Path(part_dir).mkdir(parents=True, exist_ok=True)
-        pq.write_table(merged_tbl, out_path, filesystem=s_fs, compression="snappy")
+        write_parquet_partition_atomic(s_fs, part_dir, merged_tbl, filename="data.parquet")
         written_counts[ev_date] = merged_tbl.num_rows
     return removed_total
 
@@ -174,9 +171,7 @@ def _write_pending_quarantine(
             if prev_tbl is not None:
                 tables.insert(0, prev_tbl)
         merged_tbl = pa.concat_tables(tables, promote_options="default") if len(tables) > 1 else tables[0]
-        if isinstance(q_fs, pafs.LocalFileSystem):
-            Path(part_dir).mkdir(parents=True, exist_ok=True)
-        pq.write_table(merged_tbl, out_path, filesystem=q_fs, compression="snappy")
+        write_parquet_partition_atomic(q_fs, part_dir, merged_tbl, filename="quarantine.parquet")
         written_dates.add(ev_date)
 
 

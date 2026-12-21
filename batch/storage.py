@@ -19,6 +19,7 @@ from common.envelope import parse_envelope
 log = logging.getLogger("gbfs.batch.storage")
 
 MIN_PARQUET_SIZE = 12
+PARQUET_ROW_GROUP_SIZE = 128_000
 
 
 def get_bucket_name(cfg: BatchConfig, layer: str) -> str:
@@ -278,7 +279,10 @@ def read_parquet_table_safe(
         log.debug("Không lấy được metadata của %s: %s", fpath, e)
 
     try:
-        return pq.read_table(fpath, filesystem=fs, columns=columns)
+        # Đọc trực tiếp file bằng ParquetFile để không bị PyArrow tự ghép cột Hive (year/month/day/hour/date)
+        with fs.open_input_file(fpath) as handle:
+            pf = pq.ParquetFile(handle)
+            return pf.read(columns=columns)
     except (pa.ArrowException, OSError) as e:
         log.error("File parquet hỏng/không đọc được, bỏ qua: %s (%s)", fpath, str(e).splitlines()[0][:200])
         return None
@@ -309,6 +313,110 @@ def list_date_partitions(cfg: BatchConfig, layer: str, *subpaths: str) -> List[s
             if m:
                 dates.append(m.group(1))
     return sorted(dates)
+
+
+def write_parquet_partition_atomic(
+    fs: pafs.FileSystem,
+    part_dir: str,
+    table: pa.Table,
+    filename: str = "data.parquet",
+    row_group_size: int = PARQUET_ROW_GROUP_SIZE,
+) -> str:
+    """Ghi 1 file Parquet Snappy vào phân vùng và xóa file `.parquet` cũ thừa để chạy lại idempotent."""
+    if isinstance(fs, pafs.LocalFileSystem):
+        Path(part_dir).mkdir(parents=True, exist_ok=True)
+    target_path = f"{part_dir.rstrip('/')}/{filename}"
+    pq.write_table(
+        table,
+        target_path,
+        filesystem=fs,
+        compression="snappy",
+        row_group_size=row_group_size,
+    )
+    target_norm = target_path.replace("\\", "/")
+    for existing in list_parquet_files(fs, part_dir):
+        if existing.replace("\\", "/") != target_norm:
+            try:
+                fs.delete_file(existing)
+            except Exception as exc:
+                log.warning("Không xóa được file cũ %s: %s", existing, exc)
+    return target_path
+
+
+def compact_bronze_day(
+    cfg: BatchConfig,
+    dataset: str,
+    target_date: str,
+    row_group_size: int = PARQUET_ROW_GROUP_SIZE,
+) -> dict:
+    """Gộp các file Parquet nhỏ trong từng thư mục `hour=HH` của 1 ngày Bronze thành `part-compacted.parquet`."""
+    dt = datetime.strptime(target_date, "%Y-%m-%d")
+    fs, day_root = resolve_pyarrow_fs_and_path(
+        cfg, "bronze", dataset, f"year={dt.year:04d}", f"month={dt.month:02d}", f"day={dt.day:02d}"
+    )
+    all_files = list_parquet_files(fs, day_root)
+    by_hour: dict[str, List[str]] = {}
+    bytes_before = 0
+    for fpath in all_files:
+        norm = fpath.replace("\\", "/")
+        parent = norm.rsplit("/", 1)[0]
+        by_hour.setdefault(parent, []).append(fpath)
+        try:
+            info = fs.get_file_info(fpath)
+            if info.size is not None:
+                bytes_before += int(info.size)
+        except Exception:
+            pass
+
+    hours_compacted = 0
+    files_after = 0
+    bytes_after = 0
+    rows_total = 0
+
+    for hour_dir in sorted(by_hour):
+        files = by_hour[hour_dir]
+        if len(files) <= 1:
+            files_after += len(files)
+            for fpath in files:
+                tbl = read_parquet_table_safe(fs, fpath)
+                if tbl is not None:
+                    rows_total += tbl.num_rows
+                try:
+                    info = fs.get_file_info(fpath)
+                    if info.size is not None:
+                        bytes_after += int(info.size)
+                except Exception:
+                    pass
+            continue
+
+        tables = [t for t in (read_parquet_table_safe(fs, f) for f in files) if t is not None]
+        if not tables:
+            continue
+        merged = pa.concat_tables(tables, promote_options="default") if len(tables) > 1 else tables[0]
+        out_path = write_parquet_partition_atomic(
+            fs, hour_dir, merged, filename="part-compacted.parquet", row_group_size=row_group_size
+        )
+        hours_compacted += 1
+        files_after += 1
+        rows_total += merged.num_rows
+        try:
+            info = fs.get_file_info(out_path)
+            if info.size is not None:
+                bytes_after += int(info.size)
+        except Exception:
+            pass
+
+    return {
+        "dataset": dataset,
+        "date": target_date,
+        "hours_scanned": len(by_hour),
+        "hours_compacted": hours_compacted,
+        "files_before": len(all_files),
+        "files_after": files_after,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "rows_total": rows_total,
+    }
 
 
 def read_parquet_dir(fs: pafs.FileSystem, root_path: str) -> pd.DataFrame:
