@@ -3,13 +3,10 @@ import argparse
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import pandas as pd
 import pyarrow as pa
-import pyarrow.fs as pafs
-import pyarrow.parquet as pq
 
 from batch.config import (
     MAX_GAP_MINUTES_FOR_DELTA,
@@ -23,6 +20,7 @@ from batch.storage import (
     list_date_partitions,
     read_parquet_dir,
     resolve_pyarrow_fs_and_path,
+    write_parquet_partition_atomic,
 )
 
 log = logging.getLogger("gbfs.batch.gold")
@@ -292,14 +290,8 @@ def run_silver_to_gold(cfg: BatchConfig, target_date: Optional[str] = None) -> D
             continue
 
         g_fs, g_part_dir = resolve_pyarrow_fs_and_path(cfg, "gold", "station_hourly", f"date={ev_date}")
-        if isinstance(g_fs, pafs.LocalFileSystem):
-            Path(g_part_dir).mkdir(parents=True, exist_ok=True)
-        out_path = f"{g_part_dir}/data.parquet"
-        pq.write_table(
-            pa.Table.from_pandas(hourly_df, preserve_index=False),
-            out_path,
-            filesystem=g_fs,
-            compression="snappy",
+        out_path = write_parquet_partition_atomic(
+            g_fs, g_part_dir, pa.Table.from_pandas(hourly_df, preserve_index=False), filename="data.parquet"
         )
         hourly_rows_written += int(len(hourly_df))
         processed_dates.append(ev_date)
@@ -314,14 +306,8 @@ def run_silver_to_gold(cfg: BatchConfig, target_date: Optional[str] = None) -> D
         profile_df = compute_station_profile_24h(all_hourly_df, all_info_df)
 
         p_fs, p_dir = resolve_pyarrow_fs_and_path(cfg, "gold", "station_profile_24h")
-        if isinstance(p_fs, pafs.LocalFileSystem):
-            Path(p_dir).mkdir(parents=True, exist_ok=True)
-        profile_path = f"{p_dir}/data.parquet"
-        pq.write_table(
-            pa.Table.from_pandas(profile_df, preserve_index=False),
-            profile_path,
-            filesystem=p_fs,
-            compression="snappy",
+        profile_path = write_parquet_partition_atomic(
+            p_fs, p_dir, pa.Table.from_pandas(profile_df, preserve_index=False), filename="data.parquet"
         )
         profile_rows = int(len(profile_df))
         log.info("[Gold:station_profile_24h] %d trạm -> %s", profile_rows, profile_path)

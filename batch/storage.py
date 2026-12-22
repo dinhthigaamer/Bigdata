@@ -19,6 +19,7 @@ from common.envelope import parse_envelope
 log = logging.getLogger("gbfs.batch.storage")
 
 MIN_PARQUET_SIZE = 12
+PARQUET_ROW_GROUP_SIZE = 128_000
 
 
 def get_bucket_name(cfg: BatchConfig, layer: str) -> str:
@@ -102,7 +103,172 @@ def parse_envelope_compat(raw: Union[dict, str, bytes]):
     return parse_envelope(obj)
 
 
-def read_parquet_table_safe(fs: pafs.FileSystem, fpath: str) -> Optional[pa.Table]:
+_WEATHER_OPTIONAL_COLS = (
+    "temperature_2m",
+    "relative_humidity_2m",
+    "precipitation",
+    "rain",
+    "snowfall",
+    "wind_speed_10m",
+    "wind_direction_10m",
+    "wind_gusts_10m",
+    "visibility",
+    "weather_code",
+)
+_WEATHER_ALLOWED_KEYS = frozenset({
+    "location_id", "latitude", "longitude", "time", "fetch_time",
+    "data_type", "source", "interval", *_WEATHER_OPTIONAL_COLS,
+})
+
+
+def _parse_utc_dt(value: Any, *, allow_none: bool = False) -> Optional[datetime]:
+    if value is None or isinstance(value, bool):
+        if allow_none:
+            return None
+        raise ValueError("thiếu timestamp")
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, (int, float)):
+        if value <= 86400:
+            if allow_none:
+                return None
+            raise ValueError(f"timestamp không hợp lệ: {value}")
+        dt = datetime.fromtimestamp(value, tz=timezone.utc)
+    else:
+        s = str(value)
+        if not s:
+            if allow_none:
+                return None
+            raise ValueError("timestamp rỗng")
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _require_nonneg_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} không hợp lệ: {val}")
+    n = int(val)
+    if n < 0:
+        raise ValueError(f"{name} phải >= 0: {n}")
+    return n
+
+
+def _optional_nonneg_int(val: Any, name: str) -> Optional[int]:
+    if val is None:
+        return None
+    return _require_nonneg_int(val, name)
+
+
+def parse_silver_row_fast(dataset: str, raw_envelope: str) -> dict:
+    """Parse nhanh envelope JSON và kiểm tra schema tương đương Pydantic cho Bronze -> Silver/DQ."""
+    obj = json.loads(raw_envelope)
+    if not isinstance(obj, dict):
+        raise ValueError("envelope phải là JSON object")
+
+    schema_ver = obj.get("schema_version", "1.0")
+    if str(schema_ver).split(".")[0] != "1":
+        raise ValueError(f"schema_version không hỗ trợ: {schema_ver}")
+
+    record_type = obj.get("record_type")
+    if record_type == "station.status":
+        record_type = "station_status"
+
+    p = obj.get("payload")
+    if not isinstance(p, dict):
+        raise ValueError("thiếu payload object")
+
+    fetched_at = _parse_utc_dt(obj.get("fetched_at"), allow_none=True)
+
+    if dataset == "station_status":
+        if record_type != "station_status":
+            raise ValueError(f"record_type không khớp: {record_type}")
+        lr = _parse_utc_dt(p.get("last_reported"), allow_none=True)
+        if lr is None:
+            raise ValueError("missing_last_reported")
+        snap = _parse_utc_dt(p["snapshot_ts"])
+        ingest_ts = _parse_utc_dt(p["ingest_ts"])
+        return {
+            "system_id": str(p["system_id"]),
+            "station_id": str(p["station_id"]),
+            "snapshot_ts": snap,
+            "last_reported": lr,
+            "num_bikes_available": _require_nonneg_int(p["num_bikes_available"], "num_bikes_available"),
+            "num_bikes_disabled": _require_nonneg_int(p.get("num_bikes_disabled", 0), "num_bikes_disabled"),
+            "num_docks_available": _require_nonneg_int(p.get("num_docks_available", 0), "num_docks_available"),
+            "num_docks_disabled": _require_nonneg_int(p.get("num_docks_disabled", 0), "num_docks_disabled"),
+            "num_ebikes_available": _optional_nonneg_int(p.get("num_ebikes_available"), "num_ebikes_available"),
+            "is_installed": bool(p["is_installed"]),
+            "is_renting": bool(p["is_renting"]),
+            "is_returning": bool(p["is_returning"]),
+            "source_version": str(p["source_version"]),
+            "ingest_ts": ingest_ts,
+            "fetched_at": fetched_at,
+            "event_date": lr.strftime("%Y-%m-%d"),
+        }
+
+    if dataset == "station_information":
+        if record_type != "station_information":
+            raise ValueError(f"record_type không khớp: {record_type}")
+        upd = _parse_utc_dt(p["updated_at"])
+        short = p.get("short_name")
+        cap = p.get("capacity")
+        rid = p.get("region_id")
+        return {
+            "system_id": str(p["system_id"]),
+            "station_id": str(p["station_id"]),
+            "name": str(p["name"]),
+            "short_name": None if short is None else str(short),
+            "lat": float(p["lat"]),
+            "lon": float(p["lon"]),
+            "capacity": None if cap is None else int(cap),
+            "region_id": None if rid is None else str(rid),
+            "is_charging": bool(p.get("is_charging", False)),
+            "source_version": str(p["source_version"]),
+            "updated_at": upd,
+            "fetched_at": fetched_at,
+            "event_date": upd.strftime("%Y-%m-%d"),
+        }
+
+    if dataset == "weather":
+        if record_type != "weather_message":
+            raise ValueError(f"record_type không khớp: {record_type}")
+        extra = set(p.keys()) - _WEATHER_ALLOWED_KEYS
+        if extra:
+            raise ValueError(f"trường thời tiết không hợp lệ: {sorted(extra)}")
+        data_type = p.get("data_type")
+        if data_type not in ("observed", "forecast"):
+            raise ValueError(f"data_type không hợp lệ: {data_type}")
+        source = p.get("source", "open_meteo")
+        if source != "open_meteo":
+            raise ValueError(f"source không hợp lệ: {source}")
+        tm = _parse_utc_dt(p["time"])
+        fetch_time = _parse_utc_dt(p["fetch_time"])
+        row = {
+            "location_id": str(p["location_id"]),
+            "latitude": float(p["latitude"]),
+            "longitude": float(p["longitude"]),
+            "time": tm,
+            "fetch_time": fetch_time,
+            "data_type": data_type,
+            "source": source,
+            "interval": int(p["interval"]),
+            "fetched_at": fetched_at,
+            "event_date": tm.strftime("%Y-%m-%d"),
+        }
+        for col in _WEATHER_OPTIONAL_COLS:
+            row[col] = p.get(col)
+        return row
+
+    raise ValueError(f"dataset không hợp lệ: {dataset}")
+
+
+def read_parquet_table_safe(
+    fs: pafs.FileSystem,
+    fpath: str,
+    columns: Optional[List[str]] = None,
+) -> Optional[pa.Table]:
     """Đọc 1 file Parquet an toàn; trả về None nếu file rỗng hoặc hỏng."""
     try:
         info = fs.get_file_info(fpath)
@@ -113,7 +279,10 @@ def read_parquet_table_safe(fs: pafs.FileSystem, fpath: str) -> Optional[pa.Tabl
         log.debug("Không lấy được metadata của %s: %s", fpath, e)
 
     try:
-        return pq.read_table(fpath, filesystem=fs)
+        # Đọc trực tiếp file bằng ParquetFile để không bị PyArrow tự ghép cột Hive (year/month/day/hour/date)
+        with fs.open_input_file(fpath) as handle:
+            pf = pq.ParquetFile(handle)
+            return pf.read(columns=columns)
     except (pa.ArrowException, OSError) as e:
         log.error("File parquet hỏng/không đọc được, bỏ qua: %s (%s)", fpath, str(e).splitlines()[0][:200])
         return None
@@ -144,6 +313,110 @@ def list_date_partitions(cfg: BatchConfig, layer: str, *subpaths: str) -> List[s
             if m:
                 dates.append(m.group(1))
     return sorted(dates)
+
+
+def write_parquet_partition_atomic(
+    fs: pafs.FileSystem,
+    part_dir: str,
+    table: pa.Table,
+    filename: str = "data.parquet",
+    row_group_size: int = PARQUET_ROW_GROUP_SIZE,
+) -> str:
+    """Ghi 1 file Parquet Snappy vào phân vùng và xóa file `.parquet` cũ thừa để chạy lại idempotent."""
+    if isinstance(fs, pafs.LocalFileSystem):
+        Path(part_dir).mkdir(parents=True, exist_ok=True)
+    target_path = f"{part_dir.rstrip('/')}/{filename}"
+    pq.write_table(
+        table,
+        target_path,
+        filesystem=fs,
+        compression="snappy",
+        row_group_size=row_group_size,
+    )
+    target_norm = target_path.replace("\\", "/")
+    for existing in list_parquet_files(fs, part_dir):
+        if existing.replace("\\", "/") != target_norm:
+            try:
+                fs.delete_file(existing)
+            except Exception as exc:
+                log.warning("Không xóa được file cũ %s: %s", existing, exc)
+    return target_path
+
+
+def compact_bronze_day(
+    cfg: BatchConfig,
+    dataset: str,
+    target_date: str,
+    row_group_size: int = PARQUET_ROW_GROUP_SIZE,
+) -> dict:
+    """Gộp các file Parquet nhỏ trong từng thư mục `hour=HH` của 1 ngày Bronze thành `part-compacted.parquet`."""
+    dt = datetime.strptime(target_date, "%Y-%m-%d")
+    fs, day_root = resolve_pyarrow_fs_and_path(
+        cfg, "bronze", dataset, f"year={dt.year:04d}", f"month={dt.month:02d}", f"day={dt.day:02d}"
+    )
+    all_files = list_parquet_files(fs, day_root)
+    by_hour: dict[str, List[str]] = {}
+    bytes_before = 0
+    for fpath in all_files:
+        norm = fpath.replace("\\", "/")
+        parent = norm.rsplit("/", 1)[0]
+        by_hour.setdefault(parent, []).append(fpath)
+        try:
+            info = fs.get_file_info(fpath)
+            if info.size is not None:
+                bytes_before += int(info.size)
+        except Exception:
+            pass
+
+    hours_compacted = 0
+    files_after = 0
+    bytes_after = 0
+    rows_total = 0
+
+    for hour_dir in sorted(by_hour):
+        files = by_hour[hour_dir]
+        if len(files) <= 1:
+            files_after += len(files)
+            for fpath in files:
+                tbl = read_parquet_table_safe(fs, fpath)
+                if tbl is not None:
+                    rows_total += tbl.num_rows
+                try:
+                    info = fs.get_file_info(fpath)
+                    if info.size is not None:
+                        bytes_after += int(info.size)
+                except Exception:
+                    pass
+            continue
+
+        tables = [t for t in (read_parquet_table_safe(fs, f) for f in files) if t is not None]
+        if not tables:
+            continue
+        merged = pa.concat_tables(tables, promote_options="default") if len(tables) > 1 else tables[0]
+        out_path = write_parquet_partition_atomic(
+            fs, hour_dir, merged, filename="part-compacted.parquet", row_group_size=row_group_size
+        )
+        hours_compacted += 1
+        files_after += 1
+        rows_total += merged.num_rows
+        try:
+            info = fs.get_file_info(out_path)
+            if info.size is not None:
+                bytes_after += int(info.size)
+        except Exception:
+            pass
+
+    return {
+        "dataset": dataset,
+        "date": target_date,
+        "hours_scanned": len(by_hour),
+        "hours_compacted": hours_compacted,
+        "files_before": len(all_files),
+        "files_after": files_after,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "rows_total": rows_total,
+    }
 
 
 def read_parquet_dir(fs: pafs.FileSystem, root_path: str) -> pd.DataFrame:

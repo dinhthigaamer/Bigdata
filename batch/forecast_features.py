@@ -4,13 +4,10 @@ import json
 import logging
 import math
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import pandas as pd
 import pyarrow as pa
-import pyarrow.fs as pafs
-import pyarrow.parquet as pq
 
 from batch.config import (
     FEATURE_BUCKET_MINUTES,
@@ -23,6 +20,7 @@ from batch.storage import (
     list_date_partitions,
     read_parquet_dir,
     resolve_pyarrow_fs_and_path,
+    write_parquet_partition_atomic,
 )
 
 log = logging.getLogger("gbfs.batch.features")
@@ -313,14 +311,8 @@ def run_forecast_features(
             continue
 
         g_fs, g_dir = resolve_pyarrow_fs_and_path(cfg, "gold", "forecast_features", f"date={ev_date}")
-        if isinstance(g_fs, pafs.LocalFileSystem):
-            Path(g_dir).mkdir(parents=True, exist_ok=True)
-        out_path = f"{g_dir}/data.parquet"
-        pq.write_table(
-            pa.Table.from_pandas(feat_df, preserve_index=False),
-            out_path,
-            filesystem=g_fs,
-            compression="snappy",
+        out_path = write_parquet_partition_atomic(
+            g_fs, g_dir, pa.Table.from_pandas(feat_df, preserve_index=False), filename="data.parquet"
         )
         rows_written += int(len(feat_df))
         processed_dates.append(ev_date)
