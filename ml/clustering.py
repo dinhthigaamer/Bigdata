@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import pickle
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -314,6 +315,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--k", type=int, default=3, help="Number of clusters (default: 3).")
     parser.add_argument("--select-k", action="store_true", help="Evaluate k in [2..5] first.")
     parser.add_argument("--output-json", help="Optional path to save cluster rows JSON.")
+    parser.add_argument("--model-output", help="Optional path to save fitted KMeans model bundle as .pkl.")
     parser.add_argument("--write-ch", action="store_true", help="Write results to ClickHouse.")
     args = parser.parse_args(argv)
 
@@ -337,6 +339,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     label_map = name_clusters(station_df, labels)
     rows = to_cluster_rows(station_df, labels, label_map)
 
+    if args.model_output:
+        model_path = Path(args.model_output)
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle = {
+            "model": km,
+            "label_map": label_map,
+            "feature_cols": CLUSTER_FEATURE_COLS,
+            "n_clusters": args.k,
+        }
+        model_path.write_bytes(pickle.dumps(bundle))
+        print(f"Saved clustering model bundle to {model_path}")
     if args.output_json:
         Path(args.output_json).write_text(
             json.dumps(rows, indent=2, default=str), encoding="utf-8"

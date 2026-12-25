@@ -798,8 +798,9 @@ def main() -> None:
 
     try:
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-
-            if args.once:
+            if args.replay:
+                run_replay(executor, sink, args, stop)
+            elif args.once:
                 # Chạy mỗi task 1 lần song song, đợi tất cả xong (result() sẽ ném lại exception nếu có)
                 futures = [
                     executor.submit(worker_run, sink, t, tasks)
