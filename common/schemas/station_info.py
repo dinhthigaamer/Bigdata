@@ -4,12 +4,17 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from common.virtual_station import get_operator
+
 log = logging.getLogger(__name__)
 
 
 class StationInfo(BaseModel):
     system_id: str
+    operator: Optional[str] = None
     station_id: str
+    h3_cell: Optional[str] = None
+    is_virtual: bool = False
     name: str
     short_name: Optional[str] = None
     lat: float
@@ -36,6 +41,7 @@ def text_of(value) -> str:
 def normalize_information(feed: dict, system_id: str) -> list[StationInfo]:
     ver = str(feed.get("version", "2.2"))
     now = datetime.now(timezone.utc)
+    operator = get_operator(system_id)
     out, skipped = [], 0
     for s in feed["data"]["stations"]:
         try:
@@ -43,6 +49,7 @@ def normalize_information(feed: dict, system_id: str) -> list[StationInfo]:
             short = s.get("short_name")
             out.append(StationInfo(
                 system_id=system_id,
+                operator=operator,
                 station_id=str(s["station_id"]),
                 name=text_of(s["name"]),
                 short_name=text_of(short) if short is not None else None,

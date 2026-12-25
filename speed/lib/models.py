@@ -15,7 +15,7 @@ class StationState:
     station_id: str
     prev_bikes: Optional[int] = None
     prev_disabled: int = 0
-    prev_docks: int = 0
+    prev_docks: Optional[int] = 0
     prev_docks_disabled: int = 0
     prev_ebikes: Optional[int] = None
     prev_cargo_bikes: Optional[int] = None
@@ -29,18 +29,23 @@ class StationState:
     active_alerts: dict[str, str] = field(default_factory=dict)
     last_alert_ts: Optional[str] = None
     last_seen_utc: Optional[str] = None
+    is_virtual: bool = False
+    operator: Optional[str] = None
+    h3_cell: Optional[str] = None
+    recent_bikes: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "StationState":
+        raw_prev_docks = data.get("prev_docks", 0)
         return cls(
             system_id=str(data["system_id"]),
             station_id=str(data["station_id"]),
             prev_bikes=data.get("prev_bikes"),
             prev_disabled=int(data.get("prev_disabled", 0)),
-            prev_docks=int(data.get("prev_docks", 0)),
+            prev_docks=int(raw_prev_docks) if raw_prev_docks is not None else None,
             prev_docks_disabled=int(data.get("prev_docks_disabled", 0)),
             prev_ebikes=data.get("prev_ebikes"),
             prev_cargo_bikes=data.get("prev_cargo_bikes"),
@@ -54,12 +59,20 @@ class StationState:
             active_alerts=dict(data.get("active_alerts") or {}),
             last_alert_ts=data.get("last_alert_ts"),
             last_seen_utc=data.get("last_seen_utc"),
+            is_virtual=bool(data.get("is_virtual", False)),
+            operator=data.get("operator"),
+            h3_cell=data.get("h3_cell"),
+            recent_bikes=[int(x) for x in (data.get("recent_bikes") or [])],
         )
 
 
 def _clone_state(state: StationState) -> StationState:
-    """Shallow-clone a StationState with an independent active_alerts copy for 2-phase commit."""
-    return replace(state, active_alerts=dict(state.active_alerts))
+    """Shallow-clone a StationState with independent mutable copies for 2-phase commit."""
+    return replace(
+        state,
+        active_alerts=dict(state.active_alerts),
+        recent_bikes=list(state.recent_bikes),
+    )
 
 
 @dataclass
@@ -74,7 +87,7 @@ class StationStatusRtRecord:
     ingest_ts: str
     num_bikes_available: int
     num_bikes_disabled: int
-    num_docks_available: int
+    num_docks_available: Optional[int]
     num_docks_disabled: int
     num_ebikes_available: Optional[int]
     num_cargo_bikes: int
@@ -86,6 +99,11 @@ class StationStatusRtRecord:
     version: int
     written_ts: Optional[str] = None
     vehicle_types_available: dict[str, int] = field(default_factory=dict)
+    operator: Optional[str] = None
+    h3_cell: Optional[str] = None
+    is_virtual: int = 0
+    low_battery_count: Optional[int] = None
+    low_battery_ratio: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -238,6 +256,9 @@ class StationInfoRecord:
     ingest_ts: str = ""
     written_ts: Optional[str] = None
     extra: str = "{}"
+    operator: Optional[str] = None
+    h3_cell: Optional[str] = None
+    is_virtual: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -260,6 +281,9 @@ class StationInfoRecord:
             ingest_ts=str(data.get("ingest_ts") or data["updated_at"]),
             written_ts=data.get("written_ts"),
             extra=str(data.get("extra") or "{}"),
+            operator=data.get("operator"),
+            h3_cell=data.get("h3_cell"),
+            is_virtual=1 if bool(data.get("is_virtual", False)) else 0,
         )
 
 

@@ -1,7 +1,9 @@
 """Unit tests for ML-04 K-Means station clustering."""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -11,6 +13,7 @@ from ml.clustering import (
     DEFAULT_CLUSTER_NAMES_3,
     KMeansClusterer,
     build_station_features,
+    main as clustering_main,
     name_clusters,
     select_k,
     to_cluster_rows,
@@ -123,3 +126,36 @@ def test_to_cluster_rows_matches_clickhouse_schema() -> None:
     assert isinstance(sample["cluster_id"], int)
     assert isinstance(sample["features"], dict)
     assert set(sample["features"].keys()) == set(CLUSTER_FEATURE_COLS)
+
+
+def test_cli_synthetic_and_output_json(tmp_path: Path) -> None:
+    out_file = tmp_path / "clusters.json"
+    clustering_main(["--synthetic", "--output-json", str(out_file)])
+    assert out_file.exists()
+    rows = json.loads(out_file.read_text(encoding="utf-8"))
+    assert len(rows) == 9
+    assert {r["cluster_label"] for r in rows} == set(DEFAULT_CLUSTER_NAMES_3)
+
+
+def test_build_station_features_handles_virtual_station_nan_occupancy() -> None:
+    df = pd.DataFrame([
+        {
+            "system_id": "lime_new_york",
+            "station_id": "h3_882a100d67fffff",
+            "bikes_available": 5.0,
+            "capacity": float("nan"),
+            "occupancy_rate": float("nan"),
+        },
+        {
+            "system_id": "lyft_nyc",
+            "station_id": "st_dock_1",
+            "bikes_available": 10.0,
+            "capacity": 20.0,
+            "occupancy_rate": 0.5,
+        },
+    ])
+    station_df = build_station_features(df)
+    assert not station_df[CLUSTER_FEATURE_COLS].isna().any().any()
+    virt = station_df[station_df["station_id"] == "h3_882a100d67fffff"].iloc[0]
+    assert virt["avg_occupancy"] == 0.0
+    assert virt["std_occupancy"] == 0.0

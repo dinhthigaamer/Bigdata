@@ -1,0 +1,558 @@
+{
+  "uid": "serving-batch-fusion",
+  "title": "Batch view và Query fusion",
+  "description": "SRV-T6: ghép Batch view và Real-time view theo batch_watermark, thống kê theo giờ, quận và chỉ số nghẽn.",
+  "tags": [
+    "serving",
+    "SRV-T6"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "browser",
+  "refresh": "5m",
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "graphTooltip": 1,
+  "templating": {
+    "list": [
+      {
+        "name": "system",
+        "label": "Hệ thống",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-ds"
+        },
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT system_id FROM bigdata.v_dim_station ORDER BY system_id",
+          "refId": "system"
+        },
+        "definition": "SELECT DISTINCT system_id FROM bigdata.v_dim_station ORDER BY system_id",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "district",
+        "label": "Quận",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-ds"
+        },
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT district FROM bigdata.v_dim_station ORDER BY district",
+          "refId": "district"
+        },
+        "definition": "SELECT DISTINCT district FROM bigdata.v_dim_station ORDER BY district",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "sort": 1,
+        "hide": 0
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Query fusion: Batch view (trước mốc T) + Real-time view (sau mốc T)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Mốc T của Batch view",
+      "description": "Batch view chính xác đến mốc T. Từ mốc T đến hiện tại, số liệu lấy từ Real-time view của Speed.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": []
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT system_id, watermark_ts AS moc_T, last_status AS trang_thai, last_updated_at AS cap_nhat_luc,\n       dateDiff('hour', watermark_ts, now()) AS gio_tre\nFROM bigdata.v_batch_watermark\nWHERE system_id IN (${system:singlequote})\nORDER BY system_id",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Tổng lượt thuê theo hãng và nguồn dữ liệu",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": [],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "sum"
+          ],
+          "fields": "",
+          "values": true
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT d.operator AS operator, source, sum(f.bikes_out) AS rentals\nFROM bigdata.v_station_flow_hourly(t_from = $__fromTime, t_to = $__toTime) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE f.system_id IN (${system:singlequote}) AND d.district IN (${district:singlequote})\nGROUP BY operator, source",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Số trạm có dữ liệu",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT uniqExact(system_id, station_id) AS stations\nFROM bigdata.v_station_flow_hourly(t_from = $__fromTime, t_to = $__toTime)\nWHERE system_id IN (${system:singlequote})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Lượt thuê theo giờ, hãng và nguồn dữ liệu",
+      "description": "Hai màu gặp nhau tại mốc T: bên trái là Batch view, bên phải là Real-time view.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": [],
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "queryType": "timeseries",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT f.hour_ts AS time, d.operator AS operator, f.source AS source, sum(f.bikes_out) AS rentals\nFROM bigdata.v_station_flow_hourly(t_from = $__fromTime, t_to = $__toTime) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE f.system_id IN (${system:singlequote}) AND d.district IN (${district:singlequote})\nGROUP BY time, operator, source ORDER BY time",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "Thống kê theo quận và theo giờ",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 17
+      },
+      "panels": []
+    },
+    {
+      "id": 7,
+      "type": "barchart",
+      "title": "Lượt thuê và trả theo quận",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 18
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": [],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xField": "quan",
+        "showValue": "auto",
+        "groupWidth": 0.7,
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT d.operator AS operator, d.district AS quan, sum(f.rentals) AS luot_thue, sum(f.returns) AS luot_tra\nFROM (\n    SELECT system_id, station_id, sum(bikes_out) AS rentals, sum(bikes_in) AS returns\n    FROM bigdata.v_station_flow_hourly(t_from = $__fromTime, t_to = $__toTime)\n    WHERE system_id IN (${system:singlequote})\n    GROUP BY system_id, station_id\n) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE d.district IN (${district:singlequote})\nGROUP BY operator, quan ORDER BY luot_thue DESC",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "barchart",
+      "title": "Lượt thuê trung bình theo giờ trong ngày (giờ New York)",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 18
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": [],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "vertical",
+        "xField": "gio",
+        "showValue": "never",
+        "groupWidth": 0.8,
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT d.operator AS operator, toString(toHour(f.hour_ts, 'America/New_York')) AS gio,\n       sum(f.bikes_out) / greatest(uniqExact(toDate(f.hour_ts, 'America/New_York')), 1) AS thue_tb_moi_ngay,\n       sum(f.bikes_in)  / greatest(uniqExact(toDate(f.hour_ts, 'America/New_York')), 1) AS tra_tb_moi_ngay\nFROM bigdata.v_station_flow_hourly(t_from = $__fromTime, t_to = $__toTime) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE f.system_id IN (${system:singlequote}) AND d.district IN (${district:singlequote})\nGROUP BY operator, toHour(f.hour_ts, 'America/New_York') AS h, gio ORDER BY h",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "row",
+      "title": "Chỉ số nghẽn (Batch view)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 26
+      },
+      "panels": []
+    },
+    {
+      "id": 10,
+      "type": "barchart",
+      "title": "Chỉ số nghẽn theo quận",
+      "description": "Chỉ số nghẽn = tỷ lệ thời gian trạm hết xe (không thuê được) cộng tỷ lệ thời gian trạm hết chỗ (không trả được), từ empty_minutes và full_minutes của Batch view.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 27
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": [],
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xField": "quan",
+        "stacking": "normal",
+        "showValue": "auto",
+        "groupWidth": 0.7,
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT d.operator AS operator, d.district AS quan,\n       sum(b.empty_min) / sum(b.hours) / 60 AS ti_le_can_xe,\n       sum(b.full_min)  / sum(b.hours) / 60 AS ti_le_day_cho\nFROM (\n    SELECT system_id, station_id, sum(empty_minutes) AS empty_min, sum(full_minutes) AS full_min, count() AS hours\n    FROM bigdata.station_flow_batch FINAL\n    WHERE $__timeFilter(hour_ts) AND system_id IN (${system:singlequote})\n    GROUP BY system_id, station_id\n) AS b\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE d.district IN (${district:singlequote})\nGROUP BY operator, quan ORDER BY ti_le_can_xe + ti_le_day_cho DESC",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "table",
+      "title": "Top 15 trạm nghẽn nhất",
+      "description": "",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 27
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "mappings": []
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "chi_so_nghen"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "gauge",
+                  "mode": "basic"
+                }
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {},
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "queryType": "table",
+          "pluginVersion": "4.24.0",
+          "rawSql": "SELECT d.operator AS operator, d.name AS tram, d.district AS quan, b.system_id AS he_thong,\n       round(b.empty_min / b.hours, 1) AS phut_can_xe_moi_gio,\n       round(b.full_min / b.hours, 1)  AS phut_day_cho_moi_gio,\n       (b.empty_min + b.full_min) / b.hours / 60 AS chi_so_nghen\nFROM (\n    SELECT system_id, station_id, sum(empty_minutes) AS empty_min, sum(full_minutes) AS full_min, count() AS hours\n    FROM bigdata.station_flow_batch FINAL\n    WHERE $__timeFilter(hour_ts) AND system_id IN (${system:singlequote})\n    GROUP BY system_id, station_id\n) AS b\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE d.district IN (${district:singlequote})\nORDER BY chi_so_nghen DESC\nLIMIT 15",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

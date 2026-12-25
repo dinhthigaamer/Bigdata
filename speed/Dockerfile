@@ -21,6 +21,7 @@ COPY --from=spark-base /opt/spark /opt/spark
 RUN printf "/opt/spark/python\n/opt/spark/python/lib/py4j-0.10.9.7-src.zip\n" \
     > /usr/local/lib/python3.11/site-packages/spark.pth
 
+# Installs Python dependencies including h3>=4.1,<5 from requirements.txt
 COPY requirements.txt /app/requirements.txt
 RUN grep -vE '^(pyspark|py4j)([=<>!~].*)?$' /app/requirements.txt > /tmp/requirements-speed.txt \
     && pip install --no-cache-dir --default-timeout=300 --retries=5 -r /tmp/requirements-speed.txt \

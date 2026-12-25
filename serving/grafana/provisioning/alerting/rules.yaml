@@ -40,6 +40,7 @@ groups:
                     WHERE $__timeFilter(ts)
                       AND severity = 'critical'
                       AND resolved = 0
+                      AND system_id = 'lyft_nyc'
                     GROUP BY time, system_id
                     ORDER BY time
                 refId: A
@@ -99,7 +100,7 @@ groups:
                 maxDataPoints: 43200
                 refId: C
                 type: threshold
-          noDataState: NoData
+          noDataState: OK
           execErrState: Error
           for: 2m
           annotations:
@@ -244,6 +245,7 @@ groups:
                     SELECT now() AS time, system_id,
                            100 * countIf(is_renting = 0 OR is_installed = 0) / count() AS pct_offline
                     FROM bigdata.station_latest FINAL
+                    WHERE system_id = 'lyft_nyc'
                     GROUP BY system_id
                 refId: A
             - refId: B
@@ -309,6 +311,239 @@ groups:
             summary: '{{ $labels.system_id }}: {{ printf "%.1f" $values.B.Value }}% trạm không hoạt động (ngưỡng 20%).'
           labels:
             severity: critical
+            team: bigdata
+          isPaused: false
+          notification_settings:
+            receiver: telegram-bigdata
+    - orgId: 1
+      name: forecast_alerts_5m
+      folder: alert_rules
+      interval: 5m
+      rules:
+        - uid: ml09_forecast_low_bikes
+          title: 'Rule D (ML-09): Dự báo trạm sắp cạn xe (15-60 phút tới)'
+          condition: C
+          data:
+            - refId: A
+              queryType: timeseries
+              relativeTimeRange:
+                from: 1800
+                to: 0
+              datasourceUid: clickhouse-ds
+              model:
+                editorType: sql
+                format: 0
+                intervalMs: 1000
+                maxDataPoints: 43200
+                meta:
+                    builderOptions:
+                        columns: []
+                        database: ""
+                        limit: 1000
+                        meta: {}
+                        mode: list
+                        queryType: table
+                        table: ""
+                pluginVersion: 4.24.0
+                queryType: timeseries
+                rawSql: |-
+                    SELECT
+                        now() AS time,
+                        f.system_id AS system_id,
+                        uniqExact(f.station_id) AS stations
+                    FROM (
+                        SELECT
+                            system_id,
+                            station_id,
+                            horizon_min,
+                            argMax(pred_bikes, forecast_ts) AS pred_bikes
+                        FROM bigdata.forecast_rt FINAL
+                        WHERE forecast_ts >= now() - INTERVAL 30 MINUTE
+                          AND target_ts > now()
+                        GROUP BY system_id, station_id, horizon_min
+                    ) AS f
+                    INNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)
+                    WHERE d.capacity > 0
+                      AND f.pred_bikes <= 2
+                    GROUP BY time, f.system_id
+                refId: A
+            - refId: B
+              relativeTimeRange:
+                from: 1800
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params: []
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - B
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: A
+                intervalMs: 1000
+                maxDataPoints: 43200
+                reducer: last
+                refId: B
+                type: reduce
+            - refId: C
+              relativeTimeRange:
+                from: 1800
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params:
+                            - 0
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - C
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: B
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: C
+                type: threshold
+          noDataState: OK
+          execErrState: Error
+          for: 5m
+          annotations:
+            summary: '{{ $labels.system_id }}: {{ printf "%.0f" $values.B.Value }} trạm dự báo sắp cạn xe (<= 2 xe) trong 15–60 phút tới.'
+          labels:
+            severity: warning
+            team: bigdata
+          isPaused: false
+          notification_settings:
+            receiver: telegram-bigdata
+        - uid: ml09_forecast_full_docks
+          title: 'Rule E (ML-09): Dự báo trạm sắp đầy chỗ (15-60 phút tới)'
+          condition: C
+          data:
+            - refId: A
+              queryType: timeseries
+              relativeTimeRange:
+                from: 1800
+                to: 0
+              datasourceUid: clickhouse-ds
+              model:
+                editorType: sql
+                format: 0
+                intervalMs: 1000
+                maxDataPoints: 43200
+                meta:
+                    builderOptions:
+                        columns: []
+                        database: ""
+                        limit: 1000
+                        meta: {}
+                        mode: list
+                        queryType: table
+                        table: ""
+                pluginVersion: 4.24.0
+                queryType: timeseries
+                rawSql: |-
+                    SELECT
+                        now() AS time,
+                        f.system_id AS system_id,
+                        uniqExact(f.station_id) AS stations
+                    FROM (
+                        SELECT
+                            system_id,
+                            station_id,
+                            horizon_min,
+                            argMax(pred_bikes, forecast_ts) AS pred_bikes
+                        FROM bigdata.forecast_rt FINAL
+                        WHERE forecast_ts >= now() - INTERVAL 30 MINUTE
+                          AND target_ts > now()
+                        GROUP BY system_id, station_id, horizon_min
+                    ) AS f
+                    INNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)
+                    WHERE d.capacity > 0
+                      AND f.pred_bikes >= d.capacity - 2
+                    GROUP BY time, f.system_id
+                refId: A
+            - refId: B
+              relativeTimeRange:
+                from: 1800
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params: []
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - B
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: A
+                intervalMs: 1000
+                maxDataPoints: 43200
+                reducer: last
+                refId: B
+                type: reduce
+            - refId: C
+              relativeTimeRange:
+                from: 1800
+                to: 0
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params:
+                            - 0
+                        type: gt
+                      operator:
+                        type: and
+                      query:
+                        params:
+                            - C
+                      reducer:
+                        params: []
+                        type: last
+                      type: query
+                datasource:
+                    type: __expr__
+                    uid: __expr__
+                expression: B
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: C
+                type: threshold
+          noDataState: OK
+          execErrState: Error
+          for: 5m
+          annotations:
+            summary: '{{ $labels.system_id }}: {{ printf "%.0f" $values.B.Value }} trạm dự báo sắp đầy chỗ (còn <= 2 chỗ) trong 15–60 phút tới.'
+          labels:
+            severity: warning
             team: bigdata
           isPaused: false
           notification_settings:

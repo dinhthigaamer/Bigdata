@@ -16,3 +16,4 @@ data/
 speed/logs/
 
 *.csv
+**/scripts/

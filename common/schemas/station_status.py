@@ -4,6 +4,8 @@ from typing import Any, List, Optional
 
 from pydantic import BaseModel, Field
 
+from common.virtual_station import get_operator
+
 log = logging.getLogger(__name__)
 
 
@@ -14,14 +16,19 @@ class VehicleCount(BaseModel):
 
 class StationStatus(BaseModel):
     system_id: str
+    operator: Optional[str] = None
     station_id: str
+    h3_cell: Optional[str] = None
+    is_virtual: bool = False
     snapshot_ts: datetime
     last_reported: Optional[datetime] = None
     num_bikes_available: int = Field(ge=0)
     num_bikes_disabled: int = Field(default=0, ge=0)
-    num_docks_available: int = Field(default=0, ge=0)
+    num_docks_available: Optional[int] = Field(default=0, ge=0)
     num_docks_disabled: int = Field(default=0, ge=0)
     num_ebikes_available: Optional[int] = Field(default=None, ge=0)
+    low_battery_count: Optional[int] = Field(default=None, ge=0)
+    low_battery_ratio: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     is_installed: bool
     is_renting: bool
     is_returning: bool
@@ -52,11 +59,13 @@ def normalize_status(feed: dict, system_id: str) -> list[StationStatus]:
     ver = str(feed.get("version", "2.2"))
     now = datetime.now(timezone.utc)
     snap = to_dt(feed.get("last_updated")) or now
+    operator = get_operator(system_id)
     out, skipped = [], 0
     for s in feed["data"]["stations"]:
         try:
             out.append(StationStatus(
                 system_id=system_id,
+                operator=operator,
                 station_id=str(s["station_id"]),
                 snapshot_ts=snap,
                 last_reported=to_dt(s.get("last_reported")),

@@ -14,6 +14,8 @@ alerts:
   consecutive_cycles: 3              # Phải liên tục 3 chu kỳ mới bật cờ EMPTY / FULL
   disconnected_seconds: 300          # Mất kết nối: quá 5 phút (300 giây)
   low_battery_threshold: 20          # Pin yếu: <= 20% (hoặc hết e-bike ở trạm không sạc)
+  virtual_min_typical_bikes: 10      # Ô trạm ảo chỉ ghi alerts_log khi baseline >= 10 xe
+  low_battery_range_meters: 5000     # Tầm chạy < 5000m (5 km) coi là pin yếu
   cooldown_seconds: 900              # Cooldown: 15 phút (900 giây) mỗi trạm
   log_path: "speed/logs/alerts_log.jsonl"
 

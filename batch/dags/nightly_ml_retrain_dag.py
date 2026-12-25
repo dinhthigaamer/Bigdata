@@ -30,10 +30,10 @@ try:
 
     dag = DAG(
         dag_id="gbfs_nightly_ml_retrain",
-        description="ML-08: Đánh giá độ chính xác dự báo theo phiên bản và huấn luyện lại mô hình hằng đêm",
+        description="ML-08: Đánh giá độ chính xác dự báo và huấn luyện lại mô hình mỗi 7 ngày (chỉ promote khi vượt baseline và models/latest)",
         default_args=default_args,
         start_date=datetime(2026, 11, 1),
-        schedule="0 2 * * *",
+        schedule=timedelta(days=7),
         catchup=False,
         max_active_runs=1,
         tags=["gbfs", "ml", "retrain", "evaluation"],
@@ -57,10 +57,17 @@ try:
             task_id="retrain_and_register_model",
             bash_command=(
                 f"cd {WORKSPACE_DIR} && "
+                "REGISTER_FLAGS=\"--register --run-id {{ run_id }}\" && "
+                "if [ -n \"${ML_STORE_DIR:-}\" ]; then "
+                "REGISTER_FLAGS=\"$REGISTER_FLAGS --store-dir $ML_STORE_DIR\"; "
+                "fi && "
+                "if [ \"${ML_WRITE_CH:-0}\" = \"1\" ]; then "
+                "REGISTER_FLAGS=\"$REGISTER_FLAGS --write-ch\"; "
+                "fi && "
                 "if [ -n \"${ML_FEATURES_PATH:-}\" ]; then "
-                "python -m ml.forecasting --input \"$ML_FEATURES_PATH\"; "
+                "python -m ml.forecasting --input \"$ML_FEATURES_PATH\" $REGISTER_FLAGS; "
                 "else "
-                "python -m ml.forecasting --synthetic; "
+                "python -m ml.forecasting --synthetic $REGISTER_FLAGS; "
                 "fi"
             ),
         )

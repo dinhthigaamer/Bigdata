@@ -4,9 +4,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import statistics
 import threading
 from typing import Any, Optional, Union
 
+from common.virtual_station import get_operator, is_virtual_station_id
 from speed.lib.config import SpeedConfig
 from speed.lib.models import (
     CARGO_VEHICLE_TYPE_IDS,
@@ -236,6 +238,11 @@ class StatefulStationProcessor:
                     or _parse_dt(row.get("fetched_at"))
                     or updated_dt
                 )
+                is_virtual = bool(row.get("is_virtual", False)) or is_virtual_station_id(
+                    station_id, system_id
+                )
+                operator = str(row.get("operator") or get_operator(system_id))
+                h3_cell = str(row["h3_cell"]) if row.get("h3_cell") is not None else None
                 rec = StationInfoRecord(
                     system_id=system_id,
                     station_id=station_id,
@@ -251,6 +258,9 @@ class StatefulStationProcessor:
                     version=int(updated_dt.timestamp() * 1000),
                     ingest_ts=_format_iso(ingest_dt),
                     extra=json.dumps(row.get("extra") or {}, ensure_ascii=False),
+                    operator=operator,
+                    h3_cell=h3_cell,
+                    is_virtual=1 if is_virtual else 0,
                 )
                 updated_map[key] = rec
 
@@ -430,9 +440,16 @@ class StatefulStationProcessor:
                 missing_data_dropped += 1
                 continue
 
+            is_virtual = bool(row.get("is_virtual", False)) or is_virtual_station_id(
+                station_id, system_id
+            )
             bikes = _safe_nonneg_int(row.get("num_bikes_available"))
             disabled, disabled_ok = _safe_opt_nonneg_int(row.get("num_bikes_disabled"), default=0)
-            docks, docks_ok = _safe_opt_nonneg_int(row.get("num_docks_available"), default=0)
+            raw_docks = row.get("num_docks_available")
+            if is_virtual and raw_docks is None:
+                docks, docks_ok = None, True
+            else:
+                docks, docks_ok = _safe_opt_nonneg_int(raw_docks, default=0)
             docks_disabled, docks_dis_ok = _safe_opt_nonneg_int(row.get("num_docks_disabled"), default=0)
             raw_ebikes = row.get("num_ebikes_available")
             ebikes = None if raw_ebikes is None else _safe_nonneg_int(raw_ebikes)
@@ -440,6 +457,10 @@ class StatefulStationProcessor:
             if bikes is None or not disabled_ok or not docks_ok or not docks_dis_ok or not ebikes_ok:
                 missing_data_dropped += 1
                 continue
+
+            raw_lbc = row.get("low_battery_count")
+            low_battery_count = None if raw_lbc is None else _safe_nonneg_int(raw_lbc)
+            low_battery_ratio = _safe_opt_float(row.get("low_battery_ratio"))
 
             snap_ts = snapshot_ts or event_ts
             normalized.append(
@@ -455,11 +476,22 @@ class StatefulStationProcessor:
                         "_docks": docks,
                         "_docks_disabled": docks_disabled,
                         "_ebikes": ebikes,
+                        "_is_virtual": is_virtual,
+                        "_low_battery_count": low_battery_count,
+                        "_low_battery_ratio": low_battery_ratio,
                     },
                 )
             )
         normalized.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
         return normalized, missing_data_dropped
+
+    def _is_station_alert_eligible(self, st: StationState) -> bool:
+        """Skip DISCONNECTED alerts for low-volume virtual cells (< virtual_min_typical_bikes)."""
+        if not st.is_virtual:
+            return True
+        if len(st.recent_bikes) < 3:
+            return False
+        return statistics.median(st.recent_bikes) >= self.config.alerts.virtual_min_typical_bikes
 
     def _scan_batch_silent_stations(
         self,
@@ -474,6 +506,8 @@ class StatefulStationProcessor:
         disconnect_alerts: list[AlertRecord] = []
         for key, st in all_states.items():
             if key in reporting_keys or not st.prev_is_installed:
+                continue
+            if not self._is_station_alert_eligible(st):
                 continue
             if "DISCONNECTED" in st.active_alerts:
                 silent_keys.add(key)
@@ -647,6 +681,20 @@ class StatefulStationProcessor:
             docks = row["_docks"]
             docks_disabled = row["_docks_disabled"]
             ebikes = row["_ebikes"]
+            is_virtual = row["_is_virtual"]
+            operator = str(row.get("operator") or get_operator(system_id))
+            h3_cell = str(row["h3_cell"]) if row.get("h3_cell") is not None else None
+            low_battery_count = row["_low_battery_count"]
+            low_battery_ratio = row["_low_battery_ratio"]
+
+            state.is_virtual = is_virtual
+            state.operator = operator
+            state.h3_cell = h3_cell
+            if is_virtual:
+                state.recent_bikes.append(bikes)
+                if len(state.recent_bikes) > 60:
+                    state.recent_bikes = state.recent_bikes[-60:]
+
             vt_raw = row.get("vehicle_types_available")
             cargo_bikes = _extract_cargo_bikes(vt_raw)
             vt_map = _extract_vehicle_types_map(vt_raw)
@@ -659,11 +707,19 @@ class StatefulStationProcessor:
             station_name = info.name if info is not None else None
             if "is_charging" not in extra and info is not None:
                 extra["is_charging"] = "true" if info.is_charging else "false"
-            curr_cap = bikes + disabled + docks + docks_disabled
+            curr_cap = (
+                (bikes + disabled)
+                if is_virtual
+                else (bikes + disabled + (docks or 0) + docks_disabled)
+            )
             capacity = (
-                info.capacity
-                if (info is not None and info.capacity is not None)
-                else (curr_cap if curr_cap > 0 else None)
+                None
+                if is_virtual
+                else (
+                    info.capacity
+                    if (info is not None and info.capacity is not None)
+                    else (curr_cap if curr_cap > 0 else None)
+                )
             )
 
             status_rt.append(
@@ -687,6 +743,11 @@ class StatefulStationProcessor:
                     source_version=str(row.get("source_version") or ""),
                     version=int(ingest_ts.timestamp() * 1000),
                     vehicle_types_available=vt_map,
+                    operator=operator,
+                    h3_cell=h3_cell,
+                    is_virtual=1 if is_virtual else 0,
+                    low_battery_count=low_battery_count,
+                    low_battery_ratio=low_battery_ratio,
                 )
             )
 
@@ -724,6 +785,7 @@ class StatefulStationProcessor:
                 station_name=station_name,
                 ingest_ts=ingest_ts,
                 use_snapshot_alert_ts=same_event_newer_snapshot,
+                is_virtual=is_virtual,
             )
             alerts.extend(row_alerts)
 
@@ -802,6 +864,8 @@ class StatefulStationProcessor:
 
             for key, st in self.states.items():
                 if not st.prev_is_installed:
+                    continue
+                if not self._is_station_alert_eligible(st):
                     continue
                 ref_dt = _parse_dt(st.last_seen_utc) or _parse_dt(st.prev_event_ts)
                 if ref_dt is None:

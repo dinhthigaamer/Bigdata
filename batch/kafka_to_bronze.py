@@ -35,10 +35,11 @@ RECORD_TYPE_TO_TOPIC = {
     "station.status": "station.status",
     "station_information": "station.info",
     "weather_message": "weather",
+    "free_bike_status": "vehicle.status",
 }
 
 KNOWN_TOPIC_PREFIXES = tuple(ALL_TOPICS) + tuple(LEGACY_TOPIC_TO_DATASET.keys())
-SKIPPED_FILE_PREFIXES = ("ingestion.dlq", "dlq.", "raw.http_response", "vehicle.status.")
+SKIPPED_FILE_PREFIXES = ("ingestion.dlq", "dlq.", "raw.http_response")
 
 BRONZE_SCHEMA = pa.schema([
     pa.field("topic", pa.string()),
@@ -64,7 +65,7 @@ def _extract_record(raw: str, default_topic: str = "station.status", key: Option
         pass
 
     record_type = obj.get("record_type")
-    if record_type in ("dlq", "raw_response", "free_bike_status"):
+    if record_type in ("dlq", "raw_response"):
         return None, {}
     if record_type == "station.status":
         record_type = "station_status"
@@ -113,9 +114,11 @@ def flush_to_bronze(cfg: BatchConfig, dataset: str, rows: List[dict]) -> int:
     return len(rows)
 
 
-def read_files(cfg: BatchConfig, patterns: List[str]) -> Dict[str, int]:
-    """Đọc các file JSONL (bỏ qua file DLQ/raw) và ghi xuống Bronze."""
+def read_files(cfg: BatchConfig, patterns: List[str], batch_size: Optional[int] = None) -> Dict[str, int]:
+    """Đọc JSONL vào Bronze, bỏ qua DLQ và raw response."""
+    limit = batch_size or cfg.kafka.batch_size
     buckets: Dict[str, List[dict]] = defaultdict(list)
+    stats: Dict[str, int] = defaultdict(int)
     files = sorted({Path(p) for pat in patterns for p in (glob.glob(pat) or [pat]) if Path(p).is_file()})
     for path in files:
         if path.name.startswith(SKIPPED_FILE_PREFIXES):
@@ -128,13 +131,27 @@ def read_files(cfg: BatchConfig, patterns: List[str]) -> Dict[str, int]:
                     ds, row = _extract_record(line.strip(), default_topic=default_topic)
                     if ds is not None:
                         buckets[ds].append(row)
-    return {ds: flush_to_bronze(cfg, ds, rows) for ds, rows in buckets.items()}
+                        if len(buckets[ds]) >= limit:
+                            stats[ds] += flush_to_bronze(cfg, ds, buckets[ds])
+                            buckets[ds].clear()
+    for ds, rows in list(buckets.items()):
+        if rows:
+            stats[ds] += flush_to_bronze(cfg, ds, rows)
+            buckets[ds].clear()
+    return dict(stats)
 
 
-def read_kafka(cfg: BatchConfig, bootstrap: str, topics: List[str], flush_sec: int) -> Dict[str, int]:
+def read_kafka(
+    cfg: BatchConfig,
+    bootstrap: str,
+    topics: List[str],
+    flush_sec: int,
+    batch_size: Optional[int] = None,
+) -> Dict[str, int]:
     """Nghe Kafka, gom lô ghi Bronze Parquet định kỳ kèm commit offset."""
     from confluent_kafka import Consumer, KafkaError
 
+    limit = batch_size or cfg.kafka.batch_size
     c = Consumer({
         "bootstrap.servers": bootstrap,
         "group.id": cfg.kafka.consumer_group,
@@ -142,7 +159,10 @@ def read_kafka(cfg: BatchConfig, bootstrap: str, topics: List[str], flush_sec: i
         "enable.auto.commit": False,
     })
     c.subscribe(topics)
-    log.info("[Bronze] Đang nghe Kafka %s | topics=%s | backend=%s", bootstrap, topics, cfg.storage.backend)
+    log.info(
+        "[Bronze] Đang nghe Kafka %s | topics=%s | backend=%s | batch_size=%d",
+        bootstrap, topics, cfg.storage.backend, limit,
+    )
 
     stop = False
 
@@ -173,7 +193,7 @@ def read_kafka(cfg: BatchConfig, bootstrap: str, topics: List[str], flush_sec: i
                         buffers[ds].append(row)
 
             total_buf = sum(len(v) for v in buffers.values())
-            if total_buf >= 2000 or (total_buf > 0 and time.monotonic() - last_flush >= flush_sec):
+            if total_buf >= limit or (total_buf > 0 and time.monotonic() - last_flush >= flush_sec):
                 for ds, rows in list(buffers.items()):
                     stats[ds] += flush_to_bronze(cfg, ds, rows)
                     buffers[ds].clear()
@@ -198,6 +218,7 @@ def main() -> None:
     ap.add_argument("--kafka", default=None)
     ap.add_argument("--topic", action="append")
     ap.add_argument("--flush-interval", type=int, default=60)
+    ap.add_argument("--batch-size", type=int, default=None)
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -205,9 +226,15 @@ def main() -> None:
     ensure_local_layout(cfg)
 
     if args.file:
-        stats = read_files(cfg, args.file)
+        stats = read_files(cfg, args.file, batch_size=args.batch_size)
     else:
-        stats = read_kafka(cfg, args.kafka or cfg.kafka.bootstrap_servers, args.topic or list(ALL_TOPICS), args.flush_interval)
+        stats = read_kafka(
+            cfg,
+            args.kafka or cfg.kafka.bootstrap_servers,
+            args.topic or list(ALL_TOPICS),
+            args.flush_interval,
+            batch_size=args.batch_size,
+        )
     print("\nTổng kết nạp Bronze:", stats)
 
 

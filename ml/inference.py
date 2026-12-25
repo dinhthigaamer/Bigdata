@@ -60,9 +60,10 @@ class ClickHouseForecastReader:
             system_id,
             station_id,
             event_ts AS last_reported,
-            bikes_available AS num_bikes_available,
-            docks_available AS num_docks_available,
-            ebikes_available AS num_ebikes_available
+            num_bikes_available,
+            num_docks_available,
+            num_ebikes_available,
+            is_virtual
         FROM {self.database}.station_status_rt FINAL
         WHERE event_ts >= {{since:DateTime64(3, 'UTC')}}
           AND event_ts <= {{until:DateTime64(3, 'UTC')}}
@@ -74,7 +75,8 @@ class ClickHouseForecastReader:
         SELECT
             system_id,
             station_id,
-            capacity
+            capacity,
+            is_virtual
         FROM {self.database}.dim_station FINAL
         """
         return self._query_df(sql)
@@ -84,14 +86,16 @@ class ClickHouseForecastReader:
         SELECT
             location_id,
             time,
+            data_type,
+            fetch_time,
             temperature_2m,
             relative_humidity_2m,
             precipitation,
             wind_speed_10m,
             weather_code
         FROM {self.database}.weather_latest FINAL
-        WHERE time >= {{since:DateTime64(3, 'UTC')}}
-          AND time <= {{until:DateTime64(3, 'UTC')}}
+        WHERE time >= {{since:DateTime('UTC')}}
+          AND time <= {{until:DateTime('UTC')}}
         """
         return self._query_df(sql, {"since": since, "until": until})
 
@@ -173,7 +177,7 @@ def run_once(
     since = forecast_ts - timedelta(minutes=lookback_minutes)
 
     forecaster, metrics, _schema = load_model_bundle(store, prefix=model_prefix)
-    model_version = str(metrics.get("version", ""))
+    model_version = str(metrics.get("model_version") or metrics.get("version", ""))
 
     status_df = reader.read_station_status_rt(since, forecast_ts)
     info_df = reader.read_station_info()

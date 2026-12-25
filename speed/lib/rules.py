@@ -2,6 +2,7 @@
 from datetime import datetime
 import html
 import json
+import statistics
 from typing import Any, Optional
 
 from speed.lib.config import AlertsConfig, DeltaConfig
@@ -30,7 +31,7 @@ def build_telegram_html(
     is_active: int,
     event_ts: datetime,
     bikes: int,
-    docks: int,
+    docks: Optional[int],
     ebikes: Optional[int],
     summary_text: str,
     consecutive_cycles: Optional[int] = None,
@@ -51,10 +52,11 @@ def build_telegram_html(
     ]
     if station_name:
         lines.append(f"Tên trạm: <b>{html.escape(station_name)}</b>")
+    docks_str = "N/A" if docks is None else str(docks)
     lines.extend([
         f"Mã trạm: <code>{html.escape(station_id)}</code>",
         f"Trạng thái: {html.escape(summary_text)}",
-        f"Số xe còn: <b>{bikes}</b> | Chỗ trống: <b>{docks}</b>",
+        f"Số xe còn: <b>{bikes}</b> | Chỗ trống: <b>{docks_str}</b>",
     ])
     if ebikes is not None:
         lines.append(f"Xe điện khả dụng: <b>{ebikes}</b>")
@@ -74,7 +76,7 @@ def _compute_delta_record(
     ingest_ts: datetime,
     bikes: int,
     disabled: int,
-    docks: int,
+    docks: Optional[int],
     docks_disabled: int,
     cargo_bikes: int,
     is_installed: bool,
@@ -96,8 +98,10 @@ def _compute_delta_record(
 
     disabled_delta = disabled - state.prev_disabled
     gap_seconds = max(0, int((event_ts - prev_dt).total_seconds()))
-    prev_cap = state.prev_bikes + state.prev_disabled + state.prev_docks + state.prev_docks_disabled
-    curr_cap = bikes + disabled + docks + docks_disabled
+    prev_docks_val = state.prev_docks if state.prev_docks is not None else 0
+    docks_val = docks if docks is not None else 0
+    prev_cap = state.prev_bikes + state.prev_disabled + prev_docks_val + state.prev_docks_disabled
+    curr_cap = bikes + disabled + docks_val + docks_disabled
     cargo_delta = (cargo_bikes - state.prev_cargo_bikes) if state.prev_cargo_bikes is not None else 0
 
     is_rebalance = 0
@@ -127,7 +131,7 @@ def _compute_delta_record(
         empty_gain_half = (
             prev_cap > 0
             and (state.prev_bikes / prev_cap) <= 0.30
-            and raw_delta >= max(6, int(round(delta_cfg.rebalance_ratio * state.prev_docks)))
+            and raw_delta >= max(6, int(round(delta_cfg.rebalance_ratio * prev_docks_val)))
         )
 
         if (exceeds_abs or full_drop_half or empty_gain_half) and gap_seconds <= 300:
@@ -163,7 +167,7 @@ def _make_alert_record(
     started_at: str,
     event_ts: datetime,
     bikes: int,
-    docks: int,
+    docks: Optional[int],
     ebikes: Optional[int],
     message: str,
     station_name: Optional[str] = None,
@@ -256,7 +260,7 @@ def _evaluate_station_alerts(
     snapshot_ts: datetime,
     last_reported: Optional[datetime],
     bikes: int,
-    docks: int,
+    docks: Optional[int],
     ebikes: Optional[int],
     curr_cap: int,
     is_installed: bool,
@@ -267,10 +271,11 @@ def _evaluate_station_alerts(
     station_name: Optional[str] = None,
     ingest_ts: Optional[datetime] = None,
     use_snapshot_alert_ts: bool = False,
+    is_virtual: bool = False,
 ) -> list[AlertRecord]:
     """Update station alert streaks/flags, emit resolved events, and enforce per-station cooldown."""
     emitted: list[AlertRecord] = []
-    if not is_installed or curr_cap == 0:
+    if not is_installed or (not is_virtual and curr_cap == 0):
         state.empty_streak = 0
         state.full_streak = 0
         return emitted
@@ -281,8 +286,13 @@ def _evaluate_station_alerts(
     else:
         state.empty_streak = 0
 
-    # 2. FULL (docks <= full_threshold for consecutive_cycles)
-    if is_returning and docks <= alerts_cfg.full_threshold:
+    # 2. FULL (docks <= full_threshold for consecutive_cycles; disabled for virtual stations)
+    if (
+        not is_virtual
+        and docks is not None
+        and is_returning
+        and docks <= alerts_cfg.full_threshold
+    ):
         state.full_streak += 1
     else:
         state.full_streak = 0
@@ -304,21 +314,32 @@ def _evaluate_station_alerts(
     event_iso = _format_iso(alert_event_ts)
 
     # 4. LOW_BATTERY (battery_pct <= threshold, low_battery flag, or non-charging station e-bike depletion)
-    battery_pct = _extract_battery_pct(extra)
-    explicit_low_bat = str(extra.get("low_battery", "")).lower() in ("true", "1")
-    is_charging = str(extra.get("is_charging", "false")).lower() == "true"
-    ebike_depleted = (
-        not is_charging
-        and ebikes is not None
-        and ebikes == 0
-        and state.prev_ebikes is not None
-        and state.prev_ebikes > 0
-    )
-    is_low_battery = (
-        (battery_pct is not None and battery_pct <= alerts_cfg.low_battery_threshold)
-        or explicit_low_bat
-        or ebike_depleted
-    )
+    # Virtual stations report low battery via low_battery_count/ratio columns rather than alerts_log.
+    if is_virtual:
+        battery_pct = None
+        is_low_battery = False
+    else:
+        battery_pct = _extract_battery_pct(extra)
+        explicit_low_bat = str(extra.get("low_battery", "")).lower() in ("true", "1")
+        is_charging = str(extra.get("is_charging", "false")).lower() == "true"
+        ebike_depleted = (
+            not is_charging
+            and ebikes is not None
+            and ebikes == 0
+            and state.prev_ebikes is not None
+            and state.prev_ebikes > 0
+        )
+        is_low_battery = (
+            (battery_pct is not None and battery_pct <= alerts_cfg.low_battery_threshold)
+            or explicit_low_bat
+            or ebike_depleted
+        )
+
+    if is_virtual and (
+        len(state.recent_bikes) < 3
+        or statistics.median(state.recent_bikes) < alerts_cfg.virtual_min_typical_bikes
+    ):
+        return emitted
 
     conditions: dict[str, tuple[bool, str, dict[str, Any]]] = {
         "DISCONNECTED": (
@@ -364,7 +385,7 @@ def _evaluate_station_alerts(
                 "gap_seconds": None,
                 "consecutive_cycles": state.full_streak,
                 "battery_pct": None,
-                "metric_value": float(docks),
+                "metric_value": float(docks if docks is not None else 0),
                 "threshold": float(alerts_cfg.full_threshold),
             },
         ),

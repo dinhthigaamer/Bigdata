@@ -1,0 +1,620 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "ML-09: Dashboard dự báo số xe khả dụng (15/30/60 phút), phân cụm trạm K-Means, hiệu năng mô hình và cảnh báo sớm trước khi cạn hoặc đầy.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "panels": [],
+      "title": "Tổng quan Dự báo & Cảnh báo Sớm",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT uniqExact(station_id) AS forecasted_stations\nFROM bigdata.forecast_rt FINAL\nWHERE forecast_ts >= now() - INTERVAL 30 MINUTE\n  AND system_id IN (${system:singlequote})\n  AND station_id IN (${station:singlequote})",
+          "refId": "A"
+        }
+      ],
+      "title": "Trạm đang có dự báo (30m gần nhất)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 10 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT uniqExact(f.station_id) AS low_bike_risk_stations\nFROM (\n    SELECT\n        system_id,\n        station_id,\n        horizon_min,\n        argMax(pred_bikes, forecast_ts) AS pred_bikes\n    FROM bigdata.forecast_rt FINAL\n    WHERE forecast_ts >= now() - INTERVAL 30 MINUTE\n      AND target_ts > now()\n      AND system_id IN (${system:singlequote})\n      AND station_id IN (${station:singlequote})\n      AND horizon_min IN (${horizon})\n    GROUP BY system_id, station_id, horizon_min\n) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE d.capacity > 0 AND f.pred_bikes <= 2",
+          "refId": "A"
+        }
+      ],
+      "title": "Trạm dự báo sắp cạn xe (<= 2 xe)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 10 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT uniqExact(f.station_id) AS full_dock_risk_stations\nFROM (\n    SELECT\n        system_id,\n        station_id,\n        horizon_min,\n        argMax(pred_bikes, forecast_ts) AS pred_bikes\n    FROM bigdata.forecast_rt FINAL\n    WHERE forecast_ts >= now() - INTERVAL 30 MINUTE\n      AND target_ts > now()\n      AND system_id IN (${system:singlequote})\n      AND station_id IN (${station:singlequote})\n      AND horizon_min IN (${horizon})\n    GROUP BY system_id, station_id, horizon_min\n) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE d.capacity > 0 AND f.pred_bikes >= d.capacity - 2",
+          "refId": "A"
+        }
+      ],
+      "title": "Trạm dự báo sắp đầy chỗ (còn <= 2 chỗ)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "purple", "value": null }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT if(empty(v), 'N/A', v) AS model_version\nFROM (\n    SELECT argMax(model_version, forecast_ts) AS v\n    FROM bigdata.forecast_rt FINAL\n    WHERE system_id IN (${system:singlequote})\n)",
+          "refId": "A"
+        }
+      ],
+      "title": "Phiên bản mô hình đang chạy",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "id": 6,
+      "panels": [],
+      "title": "Dự báo Số xe Khả dụng & Danh sách Cảnh báo Sớm",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 4,
+            "showPoints": "auto"
+          },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Thực tế (bikes_available)" },
+            "properties": [
+              { "id": "custom.lineWidth", "value": 3 },
+              { "id": "color", "value": { "fixedColor": "white", "mode": "fixed" } }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 6 },
+      "id": 7,
+      "options": {
+        "legend": { "calcs": ["mean", "lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 0,
+          "pluginVersion": "4.24.0",
+          "queryType": "timeseries",
+          "rawSql": "SELECT\n    toStartOfInterval(target_ts, INTERVAL 5 minute) AS time,\n    concat('Dự báo ', toString(horizon_min), 'm') AS metric,\n    round(avg(pred_bikes), 2) AS value\nFROM bigdata.forecast_rt FINAL\nWHERE $__timeFilter(target_ts)\n  AND system_id IN (${system:singlequote})\n  AND station_id IN (${station:singlequote})\n  AND horizon_min IN (${horizon})\nGROUP BY time, metric\nORDER BY time",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 0,
+          "pluginVersion": "4.24.0",
+          "queryType": "timeseries",
+          "rawSql": "SELECT\n    toStartOfInterval(event_ts, INTERVAL 5 minute) AS time,\n    'Thực tế (bikes_available)' AS metric,\n    round(avg(num_bikes_available), 2) AS value\nFROM bigdata.station_status_rt FINAL\nWHERE $__timeFilter(event_ts)\n  AND system_id IN (${system:singlequote})\n  AND station_id IN (${station:singlequote})\nGROUP BY time\nORDER BY time",
+          "refId": "B"
+        }
+      ],
+      "title": "Dự báo vs Số xe thực tế (trung bình các trạm được chọn)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "auto", "cellOptions": { "type": "auto" }, "inspect": false }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Cảnh báo" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "options": {
+                      "Sắp cạn xe": { "color": "red", "index": 0 },
+                      "Sắp đầy chỗ": { "color": "orange", "index": 1 }
+                    },
+                    "type": "value"
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-background" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "pred_bikes" },
+            "properties": [{ "id": "decimals", "value": 1 }]
+          }
+        ]
+      },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 6 },
+      "id": 8,
+      "options": {
+        "cellHeight": "sm",
+        "footer": { "countRows": false, "fields": "", "reducer": ["sum"], "show": false },
+        "showHeader": true,
+        "sortBy": [{ "desc": false, "displayName": "target_ts" }]
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT\n    f.system_id AS system_id,\n    f.station_id AS station_id,\n    d.name AS name,\n    d.district AS district,\n    f.horizon_min AS horizon_min,\n    s.current_bikes AS current_bikes,\n    round(f.pred_bikes, 1) AS pred_bikes,\n    d.capacity AS capacity,\n    if(f.pred_bikes <= 2, 'Sắp cạn xe', 'Sắp đầy chỗ') AS `Cảnh báo`,\n    f.latest_target_ts AS target_ts\nFROM (\n    SELECT\n        system_id,\n        station_id,\n        horizon_min,\n        argMax(pred_bikes, forecast_ts) AS pred_bikes,\n        argMax(target_ts, forecast_ts) AS latest_target_ts\n    FROM bigdata.forecast_rt FINAL\n    WHERE forecast_ts >= now() - INTERVAL 30 MINUTE\n      AND target_ts > now()\n      AND system_id IN (${system:singlequote})\n      AND station_id IN (${station:singlequote})\n      AND horizon_min IN (${horizon})\n    GROUP BY system_id, station_id, horizon_min\n) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nLEFT JOIN (\n    SELECT\n        system_id,\n        station_id,\n        argMax(num_bikes_available, event_ts) AS current_bikes\n    FROM bigdata.station_latest\n    GROUP BY system_id, station_id\n) AS s USING (system_id, station_id)\nWHERE d.capacity > 0\n  AND (f.pred_bikes <= 2 OR f.pred_bikes >= d.capacity - 2)\nORDER BY f.latest_target_ts ASC, f.pred_bikes ASC\nLIMIT 50",
+          "refId": "A"
+        }
+      ],
+      "title": "Trạm có nguy cơ cạn xe hoặc đầy chỗ trong 15–60 phút tới",
+      "type": "table"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 },
+      "id": 9,
+      "panels": [],
+      "title": "Phân cụm Trạm K-Means (station_cluster_batch)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "id": 10,
+      "options": {
+        "displayLabels": ["name", "value", "percent"],
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "values": ["value", "percent"] },
+        "pieType": "donut",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "tooltip": { "mode": "single", "sort": "none" }
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT\n    c.cluster_label AS cluster_label,\n    count() AS station_count\nFROM (\n    SELECT\n        system_id,\n        station_id,\n        argMax(cluster_label, computed_at) AS cluster_label\n    FROM bigdata.station_cluster_batch FINAL\n    WHERE has([${system:singlequote}], system_id)\n    GROUP BY system_id, station_id\n) AS c\nWHERE has([${cluster:singlequote}], c.cluster_label)\nGROUP BY c.cluster_label\nORDER BY station_count DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Phân bố trạm theo cụm K-Means",
+      "type": "piechart"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "auto", "cellOptions": { "type": "auto" }, "inspect": false },
+          "decimals": 3
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "stations" },
+            "properties": [{ "id": "decimals", "value": 0 }]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "id": 11,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT\n    c.cluster_label AS cluster_label,\n    count() AS stations,\n    round(avg(c.feats['avg_occupancy']), 3) AS avg_occupancy,\n    round(avg(c.feats['avg_inflow']), 3) AS avg_inflow,\n    round(avg(c.feats['avg_outflow']), 3) AS avg_outflow,\n    round(avg(c.feats['total_activity']), 3) AS total_activity,\n    round(avg(c.feats['peak_ratio']), 3) AS peak_ratio\nFROM (\n    SELECT\n        system_id,\n        station_id,\n        argMax(cluster_label, computed_at) AS cluster_label,\n        argMax(features, computed_at) AS feats\n    FROM bigdata.station_cluster_batch FINAL\n    WHERE has([${system:singlequote}], system_id)\n    GROUP BY system_id, station_id\n) AS c\nWHERE has([${cluster:singlequote}], c.cluster_label)\nGROUP BY c.cluster_label\nORDER BY total_activity ASC",
+          "refId": "A"
+        }
+      ],
+      "title": "Đặc trưng trung bình của từng cụm trạm",
+      "type": "table"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "custom": { "hideFrom": { "legend": false, "tooltip": false, "viz": false } },
+          "mappings": [
+            { "options": { "0": { "color": "blue", "index": 0, "text": "low_activity_residential" } }, "type": "value" },
+            { "options": { "1": { "color": "green", "index": 1, "text": "balanced_commuter" } }, "type": "value" },
+            { "options": { "2": { "color": "orange", "index": 2, "text": "high_traffic_hub" } }, "type": "value" }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 1 },
+              { "color": "orange", "value": 2 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "id": 12,
+      "options": {
+        "basemap": { "config": {}, "name": "Layer 0", "type": "osm-standard" },
+        "controls": { "mouseWheelZoom": true, "showAttribution": true, "showDebug": false, "showMeasure": false, "showScale": false, "showZoom": true },
+        "layers": [
+          {
+            "config": {
+              "showLegend": true,
+              "style": {
+                "color": { "field": "cluster_id", "fixed": "dark-green" },
+                "opacity": 0.85,
+                "rotation": { "fixed": 0, "max": 360, "min": -360, "mode": "mod" },
+                "size": { "fixed": 5, "max": 12, "min": 3 },
+                "symbol": { "fixed": "img/icons/marker/circle.svg", "mode": "fixed" }
+              }
+            },
+            "location": { "latitude": "lat", "longitude": "lon", "mode": "coords" },
+            "name": "Cụm trạm",
+            "tooltip": true,
+            "type": "markers"
+          }
+        ],
+        "tooltip": { "mode": "details" },
+        "view": { "allLayers": true, "id": "coords", "lat": 40.735, "lon": -73.96, "zoom": 11 }
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT\n    c.system_id AS system_id,\n    c.station_id AS station_id,\n    d.name AS name,\n    d.district AS district,\n    d.lat AS lat,\n    d.lon AS lon,\n    c.cluster_id AS cluster_id,\n    c.cluster_label AS cluster_label\nFROM (\n    SELECT\n        system_id,\n        station_id,\n        argMax(cluster_id, computed_at) AS cluster_id,\n        argMax(cluster_label, computed_at) AS cluster_label\n    FROM bigdata.station_cluster_batch FINAL\n    WHERE has([${system:singlequote}], system_id)\n    GROUP BY system_id, station_id\n) AS c\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE has([${cluster:singlequote}], c.cluster_label)\n  AND d.lat != 0 AND d.lon != 0",
+          "refId": "A"
+        }
+      ],
+      "title": "Bản đồ phân bố cụm trạm",
+      "type": "geomap"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
+      "id": 13,
+      "panels": [],
+      "title": "Hiệu năng Mô hình Dự báo (model_metrics)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "decimals": 3
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 25 },
+      "id": 14,
+      "options": {
+        "barRadius": 0.1,
+        "groupWidth": 0.7,
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "orientation": "auto",
+        "showValue": "always",
+        "stacking": "none",
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 1,
+          "pluginVersion": "4.24.0",
+          "queryType": "table",
+          "rawSql": "SELECT\n    concat(toString(horizon_min), 'm - ', metric_name) AS horizon_metric,\n    argMaxIf(metric_value, evaluated_at, model_name = 'lightgbm_forecaster') AS lightgbm,\n    argMaxIf(metric_value, evaluated_at, model_name = 'moving_average_baseline') AS baseline\nFROM bigdata.model_metrics\nWHERE metric_name IN ('mae', 'rmse')\n  AND horizon_min > 0\nGROUP BY horizon_min, metric_name\nORDER BY horizon_min ASC, metric_name ASC",
+          "refId": "A"
+        }
+      ],
+      "title": "So sánh MAE & RMSE: LightGBM vs Moving Average Baseline",
+      "type": "barchart"
+    },
+    {
+      "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "showPoints": "always"
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 25 },
+      "id": 15,
+      "options": {
+        "legend": { "calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "pluginVersion": "11.2.0",
+      "targets": [
+        {
+          "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+          "editorType": "sql",
+          "format": 0,
+          "pluginVersion": "4.24.0",
+          "queryType": "timeseries",
+          "rawSql": "SELECT\n    evaluated_at AS time,\n    concat(toString(horizon_min), 'm (', model_version, ')') AS metric,\n    metric_value AS value\nFROM bigdata.model_metrics\nWHERE $__timeFilter(evaluated_at)\n  AND metric_name = 'mae_improvement_pct'\n  AND horizon_min > 0\nORDER BY time",
+          "refId": "A"
+        }
+      ],
+      "title": "Tỷ lệ cải thiện MAE (%) so với Baseline qua các phiên bản",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "1m",
+  "schemaVersion": 39,
+  "tags": ["ml", "ML-09", "forecast", "clustering"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+        "definition": "SELECT DISTINCT system_id FROM bigdata.v_dim_station ORDER BY system_id",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Hệ thống",
+        "multi": true,
+        "name": "system",
+        "options": [],
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT system_id FROM bigdata.v_dim_station ORDER BY system_id",
+          "refId": "system"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+        "definition": "SELECT DISTINCT station_id FROM bigdata.v_dim_station WHERE system_id IN (${system:singlequote}) ORDER BY station_id",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Trạm",
+        "multi": true,
+        "name": "station",
+        "options": [],
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT station_id FROM bigdata.v_dim_station WHERE system_id IN (${system:singlequote}) ORDER BY station_id",
+          "refId": "station"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": "15,30,60",
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "hide": 0,
+        "includeAll": true,
+        "label": "Chân trời (phút)",
+        "multi": true,
+        "name": "horizon",
+        "options": [
+          { "selected": false, "text": "15", "value": "15" },
+          { "selected": false, "text": "30", "value": "30" },
+          { "selected": false, "text": "60", "value": "60" }
+        ],
+        "query": "15,30,60",
+        "type": "custom"
+      },
+      {
+        "current": { "selected": true, "text": ["All"], "value": ["$__all"] },
+        "datasource": { "type": "grafana-clickhouse-datasource", "uid": "clickhouse-ds" },
+        "definition": "SELECT DISTINCT cluster_label FROM bigdata.station_cluster_batch FINAL WHERE cluster_label != '' ORDER BY cluster_label",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Cụm trạm",
+        "multi": true,
+        "name": "cluster",
+        "options": [],
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT cluster_label FROM bigdata.station_cluster_batch FINAL WHERE cluster_label != '' ORDER BY cluster_label",
+          "refId": "cluster"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now+1h" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "ML Dự báo & Cụm trạm",
+  "uid": "ml-forecast-clusters",
+  "version": 1
+}

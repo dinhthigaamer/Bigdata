@@ -1,0 +1,643 @@
+{
+  "uid": "multimodal-map",
+  "title": "Bản đồ micromobility chung & Pin yếu",
+  "description": "Bản đồ micromobility phân biệt Citi Bike, Veo và Lime, kèm bản đồ pin yếu.",
+  "tags": [
+    "bigdata",
+    "multimodal",
+    "micromobility",
+    "h3",
+    "low-battery"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "graphTooltip": 1,
+  "templating": {
+    "list": [
+      {
+        "name": "operator",
+        "label": "Hãng",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-ds"
+        },
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT operator FROM bigdata.v_dim_station WHERE operator != '' ORDER BY operator",
+          "refId": "operator"
+        },
+        "definition": "SELECT DISTINCT operator FROM bigdata.v_dim_station WHERE operator != '' ORDER BY operator",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "district",
+        "label": "Vùng",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-ds"
+        },
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT district FROM bigdata.v_dim_station ORDER BY district",
+          "refId": "district"
+        },
+        "definition": "SELECT DISTINCT district FROM bigdata.v_dim_station ORDER BY district",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "system_id",
+        "label": "Hệ thống",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-ds"
+        },
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT system_id FROM bigdata.station_latest FINAL ORDER BY system_id",
+          "refId": "system_id"
+        },
+        "definition": "SELECT DISTINCT system_id FROM bigdata.station_latest FINAL ORDER BY system_id",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "sort": 1,
+        "hide": 0
+      },
+      {
+        "name": "vehicle_type",
+        "label": "Loại xe",
+        "type": "query",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse-ds"
+        },
+        "query": {
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT arrayJoin(mapKeys(vehicle_types_available)) AS vt FROM bigdata.station_latest FINAL ORDER BY vt",
+          "refId": "vehicle_type"
+        },
+        "definition": "SELECT DISTINCT arrayJoin(mapKeys(vehicle_types_available)) AS vt FROM bigdata.station_latest FINAL ORDER BY vt",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": [],
+        "sort": 1,
+        "hide": 0
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Tổng số xe Citi Bike (lyft_nyc)",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT sum(num_bikes_available) AS total_bikes FROM bigdata.station_latest FINAL WHERE system_id = 'lyft_nyc'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Tổng số xe Veo Bronx (veo-nyc)",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT sum(num_bikes_available) AS total_bikes FROM bigdata.station_latest FINAL WHERE system_id = 'veo-nyc'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Tổng số xe Veo Queens (veo-nyq)",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT sum(num_bikes_available) AS total_bikes FROM bigdata.station_latest FINAL WHERE system_id = 'veo-nyq'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "purple",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Tổng số xe pin yếu (< 5 km)",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT sumIf(coalesce(low_battery_count, 0), is_virtual = 1) AS low_battery_total FROM bigdata.station_latest FINAL"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 10
+              },
+              {
+                "color": "red",
+                "value": 50
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 5,
+      "type": "geomap",
+      "title": "Bản đồ micromobility theo hãng (Citi Bike, Veo, Lime)",
+      "gridPos": {
+        "h": 12,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT\n    d.system_id AS system_id,\n    d.operator AS operator,\n    d.district AS district,\n    d.station_id AS station_id,\n    d.name AS name,\n    d.lat AS lat,\n    d.lon AS lon,\n    d.is_virtual AS is_virtual,\n    l.num_bikes_available AS bikes,\n    l.num_docks_available AS docks,\n    l.num_ebikes_available AS ebikes,\n    coalesce(l.low_battery_count, 0) AS low_battery_count,\n    coalesce(l.low_battery_ratio, 0) AS low_battery_ratio,\n    l.event_ts AS event_ts\nFROM bigdata.station_latest AS l FINAL\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE d.operator IN (${operator:singlequote})\n  AND d.district IN (${district:singlequote})\n  AND l.system_id IN (${system_id:singlequote})\n  AND (\n      hasAny(mapKeys(l.vehicle_types_available), [${vehicle_type:singlequote}])\n      OR l.num_bikes_available = 0\n  )"
+        }
+      ],
+      "options": {
+        "basemap": {
+          "config": {},
+          "name": "Layer 0",
+          "type": "osm-standard"
+        },
+        "controls": {
+          "mouseWheelZoom": true,
+          "showAttribution": true,
+          "showDebug": false,
+          "showMeasure": false,
+          "showScale": false,
+          "showZoom": true
+        },
+        "layers": [
+          {
+            "type": "markers",
+            "name": "Micromobility",
+            "tooltip": true,
+            "location": {
+              "mode": "coords",
+              "latitude": "lat",
+              "longitude": "lon"
+            },
+            "config": {
+              "showLegend": true,
+              "style": {
+                "color": {
+                  "field": "bikes",
+                  "fixed": "dark-green"
+                },
+                "size": {
+                  "field": "bikes",
+                  "fixed": 5,
+                  "min": 3,
+                  "max": 14
+                },
+                "opacity": 0.85,
+                "symbol": {
+                  "fixed": "img/icons/marker/circle.svg",
+                  "mode": "fixed"
+                }
+              }
+            }
+          }
+        ],
+        "tooltip": {
+          "mode": "details"
+        },
+        "view": {
+          "id": "coords",
+          "lat": 40.76,
+          "lon": -73.92,
+          "zoom": 11,
+          "allLayers": true
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "geomap",
+      "title": "Bản đồ pin yếu (Trạm ảo có xe tầm chạy < 5 km)",
+      "gridPos": {
+        "h": 11,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT\n    d.system_id AS system_id,\n    d.operator AS operator,\n    d.district AS district,\n    d.h3_cell AS h3_cell,\n    d.lat AS lat,\n    d.lon AS lon,\n    l.num_bikes_available AS bikes,\n    l.low_battery_count AS low_battery_count,\n    l.low_battery_ratio AS low_battery_ratio,\n    l.event_ts AS event_ts\nFROM bigdata.station_latest AS l FINAL\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE l.is_virtual = 1\n  AND coalesce(l.low_battery_count, 0) > 0\n  AND d.operator IN (${operator:singlequote})\n  AND d.district IN (${district:singlequote})\n  AND l.system_id IN (${system_id:singlequote})\nORDER BY l.low_battery_count DESC"
+        }
+      ],
+      "options": {
+        "basemap": {
+          "config": {},
+          "name": "Layer 0",
+          "type": "osm-standard"
+        },
+        "controls": {
+          "mouseWheelZoom": true,
+          "showAttribution": true,
+          "showDebug": false,
+          "showMeasure": false,
+          "showScale": false,
+          "showZoom": true
+        },
+        "layers": [
+          {
+            "type": "markers",
+            "name": "Ô pin yếu",
+            "tooltip": true,
+            "location": {
+              "mode": "coords",
+              "latitude": "lat",
+              "longitude": "lon"
+            },
+            "config": {
+              "showLegend": true,
+              "style": {
+                "color": {
+                  "field": "low_battery_count",
+                  "fixed": "red"
+                },
+                "size": {
+                  "field": "low_battery_count",
+                  "fixed": 6,
+                  "min": 4,
+                  "max": 16
+                },
+                "opacity": 0.9,
+                "symbol": {
+                  "fixed": "img/icons/marker/circle.svg",
+                  "mode": "fixed"
+                }
+              }
+            }
+          }
+        ],
+        "tooltip": {
+          "mode": "details"
+        },
+        "view": {
+          "id": "coords",
+          "lat": 40.76,
+          "lon": -73.92,
+          "zoom": 11,
+          "allLayers": true
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Top 20 ô H3 cần thay pin trước",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT\n    d.operator AS operator,\n    d.district AS district,\n    d.h3_cell AS h3_cell,\n    l.num_bikes_available AS bikes,\n    l.low_battery_count AS low_battery_count,\n    round(coalesce(l.low_battery_ratio, 0) * 100, 1) AS pct_low_battery,\n    l.event_ts AS event_ts\nFROM bigdata.station_latest AS l FINAL\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE l.is_virtual = 1\n  AND coalesce(l.low_battery_count, 0) > 0\n  AND d.operator IN (${operator:singlequote})\n  AND d.district IN (${district:singlequote})\n  AND l.system_id IN (${system_id:singlequote})\nORDER BY l.low_battery_count DESC\nLIMIT 20"
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "low_battery_count",
+            "desc": true
+          }
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Tổng số xe Lime (lime_new_york)",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse-ds"
+          },
+          "queryType": "table",
+          "format": 1,
+          "rawSql": "SELECT sum(num_bikes_available) AS total_bikes FROM bigdata.station_latest FINAL WHERE system_id = 'lime_new_york'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    }
+  ]
+}

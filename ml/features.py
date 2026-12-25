@@ -123,6 +123,11 @@ def _prepare_status_table(status_df: pd.DataFrame) -> pd.DataFrame:
         if "num_docks_disabled" in st.columns
         else 0.0
     )
+    st["is_virtual"] = (
+        st["is_virtual"].fillna(False).astype(bool)
+        if "is_virtual" in st.columns
+        else False
+    )
     st["reported_total"] = (
         st["bikes_available"].fillna(0.0) + st["docks_available"].fillna(0.0) + disabled_b + disabled_d
     ).astype("float64")
@@ -215,6 +220,7 @@ def _compute_features_for_grid(
         "docks_available",
         "ebikes_available",
         "reported_total",
+        "is_virtual",
     ]
     base = pd.merge_asof(
         grid.sort_values(["feature_ts", "system_id", "station_id"], kind="mergesort").reset_index(drop=True),
@@ -242,10 +248,15 @@ def _compute_features_for_grid(
         cap = pd.to_numeric(base["capacity"], errors="coerce").astype("float64")
     else:
         cap = pd.Series(float("nan"), index=base.index, dtype="float64")
+    is_virt = base["is_virtual"].fillna(False).astype(bool)
     eff_cap = cap.where(cap.notna() & (cap > 0), base["reported_total"])
+    eff_cap = eff_cap.where(~is_virt, float("nan"))
     base["capacity"] = eff_cap.astype("float64")
     base["occupancy_rate"] = (
-        (base["bikes_available"] / eff_cap).where(eff_cap > 0).clip(lower=0.0, upper=1.0).astype("float64")
+        (base["bikes_available"] / eff_cap)
+        .where((~is_virt) & (eff_cap > 0))
+        .clip(lower=0.0, upper=1.0)
+        .astype("float64")
     )
 
     for lag_m in (5, 15, 30, 60):

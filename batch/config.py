@@ -42,6 +42,7 @@ TOPIC_TO_DATASET: Dict[str, str] = {
     "station.status": "station_status",
     "station.info": "station_information",
     "weather": "weather",
+    "vehicle.status": "vehicle_status",
 }
 
 LEGACY_TOPIC_TO_DATASET: Dict[str, str] = {
@@ -75,6 +76,9 @@ MAX_GAP_MINUTES_FOR_DELTA = float(os.getenv("MAX_GAP_MINUTES_FOR_DELTA", "15.0")
 WEATHER_INTERVAL_MINUTES = int(os.getenv("WEATHER_INTERVAL_MINUTES", "15"))
 WEATHER_SLOTS_PER_DAY = (24 * 60) // WEATHER_INTERVAL_MINUTES
 FEATURE_BUCKET_MINUTES = int(os.getenv("FEATURE_BUCKET_MINUTES", "5"))
+SILVER_CHUNK_SIZE = int(os.getenv("SILVER_CHUNK_SIZE", "50000"))
+BATCH_SKIP_ML_FEATURES = os.getenv("BATCH_SKIP_ML_FEATURES", "true").lower() == "true"
+BATCH_SKIP_PROFILE_24H = os.getenv("BATCH_SKIP_PROFILE_24H", "false").lower() == "true"
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,7 @@ class KafkaConfig:
     consumer_group: str = field(default_factory=lambda: os.getenv("BATCH_CONSUMER_GROUP", "gbfs-batch-bronze-writer"))
     starting_offsets: str = field(default_factory=lambda: os.getenv("BATCH_STARTING_OFFSETS", "earliest"))
     trigger_interval_sec: int = field(default_factory=lambda: int(os.getenv("BRONZE_TRIGGER_SEC", "60")))
+    batch_size: int = field(default_factory=lambda: int(os.getenv("BRONZE_BATCH_SIZE", "25000")))
 
 
 @dataclass(frozen=True)

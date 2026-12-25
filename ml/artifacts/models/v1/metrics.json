@@ -1,0 +1,41 @@
+{
+  "model_name": "lightgbm_forecaster",
+  "model_version": "v1",
+  "run_id": "",
+  "evaluated_at": "2026-12-21T18:35:06.871484+00:00",
+  "beats_baseline": true,
+  "comparison": {
+    "15m": {
+      "baseline_mae": 1.025504594518679,
+      "model_mae": 0.7986422717905264,
+      "mae_improvement_pct": 22.122019144597836,
+      "baseline_rmse": 2.338002609693712,
+      "model_rmse": 1.8089930333397013,
+      "rmse_improvement_pct": 22.626560559028334
+    },
+    "30m": {
+      "baseline_mae": 1.4333501760409022,
+      "model_mae": 1.2585525602722465,
+      "mae_improvement_pct": 12.195039194920898,
+      "baseline_rmse": 3.2448314142978782,
+      "model_rmse": 2.574149011152327,
+      "rmse_improvement_pct": 20.6692526517799
+    },
+    "60m": {
+      "baseline_mae": 2.1416658426447808,
+      "model_mae": 2.016043646914847,
+      "mae_improvement_pct": 5.86563007302768,
+      "baseline_rmse": 4.880823676798839,
+      "model_rmse": 3.8941096151851213,
+      "rmse_improvement_pct": 20.21613823716059
+    },
+    "overall": {
+      "baseline_mae": 1.5335068710681206,
+      "model_mae": 1.3577461596592066,
+      "mae_improvement_pct": 11.461357932259723,
+      "baseline_rmse": 3.487885900263476,
+      "model_rmse": 2.75908388655905,
+      "rmse_improvement_pct": 20.895236671858218
+    }
+  }
+}

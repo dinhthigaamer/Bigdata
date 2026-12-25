@@ -180,6 +180,31 @@ class BatT6Tests(unittest.TestCase):
                     "ebike_ratio": 0.0,
                     "truck_filter_count": 0,
                 },
+                {
+                    "system_id": "veo-nyc",
+                    "station_id": "veo-nyc:882a100d63fffff",
+                    "event_date": "2026-11-10",
+                    "hour_utc": 15,
+                    "obs_count": 4,
+                    "rentals": 1,
+                    "returns": 2,
+                    "net_flow": 1,
+                    "avg_bikes_available": 10.0,
+                    "min_bikes_available": 8,
+                    "max_bikes_available": 12,
+                    "avg_docks_available": None,
+                    "capacity": None,
+                    "occupancy_rate": None,
+                    "zero_bike_minutes": 0.0,
+                    "zero_dock_minutes": 0.0,
+                    "ebike_ratio": 1.0,
+                    "truck_filter_count": 0,
+                    "operator": "veo",
+                    "h3_cell": "882a100d63fffff",
+                    "is_virtual": True,
+                    "avg_low_battery_count": 2.5,
+                    "avg_low_battery_ratio": 0.2,
+                },
             ])
             h_dir = cfg.storage.local_root / cfg.storage.gold_bucket / "station_hourly" / "date=2026-11-10"
             h_dir.mkdir(parents=True, exist_ok=True)
@@ -187,19 +212,21 @@ class BatT6Tests(unittest.TestCase):
 
             dry = publish_gold_to_clickhouse(cfg, target_date="2026-11-10", dry_run=True)
             self.assertEqual(dry["status"], "DRY_RUN")
-            self.assertEqual(dry["flow_rows_prepared"], 2)
+            self.assertEqual(dry["flow_rows_prepared"], 3)
             self.assertEqual(dry["watermark_ts"], "2026-11-10T16:00:00+00:00")
 
             fake_writer = _FakeClickHouseWriter()
             res = publish_gold_to_clickhouse(cfg, target_date="2026-11-10", writer=fake_writer)
             self.assertEqual(res["status"], "OK")
-            self.assertEqual(res["flow_rows_written"], 2)
-            self.assertEqual(res["watermark_rows_written"], 3)
+            self.assertEqual(res["flow_rows_written"], 3)
+            self.assertEqual(res["watermark_rows_written"], 4)
 
             expected_flow_cols = {
                 "system_id", "station_id", "hour_ts", "bikes_in", "bikes_out",
                 "net_flow", "avg_bikes", "min_bikes", "max_bikes",
-                "empty_minutes", "full_minutes", "computed_at",
+                "empty_minutes", "full_minutes",
+                "operator", "h3_cell", "is_virtual", "low_battery_count", "low_battery_ratio",
+                "computed_at",
             }
             written_flow = fake_writer.flow_batches[0]
             self.assertEqual(set(written_flow[0].keys()), expected_flow_cols)
@@ -208,20 +235,33 @@ class BatT6Tests(unittest.TestCase):
             self.assertEqual(written_flow[0]["min_bikes"], 12)
             self.assertEqual(written_flow[0]["max_bikes"], 19)
             self.assertEqual(written_flow[0]["empty_minutes"], 3)
+            self.assertEqual(written_flow[0]["operator"], "citibike")
+            self.assertIsNone(written_flow[0]["h3_cell"])
+            self.assertEqual(written_flow[0]["is_virtual"], 0)
+            self.assertEqual(written_flow[0]["low_battery_count"], 0.0)
+            self.assertEqual(written_flow[0]["low_battery_ratio"], 0.0)
+
+            self.assertEqual(written_flow[2]["system_id"], "veo-nyc")
+            self.assertEqual(written_flow[2]["operator"], "veo")
+            self.assertEqual(written_flow[2]["h3_cell"], "882a100d63fffff")
+            self.assertEqual(written_flow[2]["is_virtual"], 1)
+            self.assertAlmostEqual(written_flow[2]["low_battery_count"], 2.5)
+            self.assertAlmostEqual(written_flow[2]["low_battery_ratio"], 0.2)
 
             wm_table, wm_rows = fake_writer.inserts[0]
             self.assertEqual(wm_table, "batch_watermark")
             by_sys = {r["system_id"]: r for r in wm_rows}
             self.assertEqual(by_sys["lyft_nyc"]["watermark_ts"], datetime(2026, 11, 10, 15, 0, tzinfo=timezone.utc))
+            self.assertEqual(by_sys["veo-nyc"]["watermark_ts"], datetime(2026, 11, 10, 16, 0, tzinfo=timezone.utc))
             self.assertEqual(by_sys["velobixi"]["watermark_ts"], datetime(2026, 11, 10, 16, 0, tzinfo=timezone.utc))
             self.assertEqual(by_sys[""]["watermark_ts"], datetime(2026, 11, 10, 16, 0, tzinfo=timezone.utc))
-            self.assertEqual(by_sys[""]["rows_processed"], 2)
+            self.assertEqual(by_sys[""]["rows_processed"], 3)
 
             fake_writer_no_wm = _FakeClickHouseWriter()
             res_no_wm = publish_gold_to_clickhouse(
                 cfg, target_date="2026-11-10", writer=fake_writer_no_wm, update_watermark=False
             )
-            self.assertEqual(res_no_wm["flow_rows_written"], 2)
+            self.assertEqual(res_no_wm["flow_rows_written"], 3)
             self.assertEqual(res_no_wm["watermark_rows_written"], 0)
             self.assertIsNone(res_no_wm["watermark_ts"])
             self.assertEqual(fake_writer_no_wm.inserts, [])

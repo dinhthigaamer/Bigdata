@@ -17,7 +17,7 @@ Tầng Học Máy (`ml/`) đảm nhiệm việc trích xuất đặc trưng chu�
 | `ml/registry.py` | **ML-06**: Quản lý phiên bản mô hình (`models/vN/`, tự động promote lên `models/latest/` khi vượt Baseline) trên Local hoặc S3/SeaweedFS, và ghi metrics vào ClickHouse `bigdata.model_metrics`. |
 | `ml/inference.py` | **ML-07**: Dịch vụ suy luận thời gian thực mỗi 5 phút: đọc `station_status_rt`, `dim_station`, `weather_latest` từ ClickHouse, tạo đặc trưng nhân quả, nạp `models/latest` và ghi dự báo vào `bigdata.forecast_rt`. |
 | `ml/forecast_accuracy.py` | **ML-08**: So sánh dự báo lịch sử (`forecast_rt`) với số xe thực tế theo `(model_version, horizon_minutes)` để tạo bảng đánh giá `bigdata.forecast_accuracy`. |
-| `batch/dags/nightly_ml_retrain_dag.py` | **ML-08**: DAG Airflow (`gbfs_nightly_ml_retrain`, chạy hằng đêm lúc 02:00 UTC) đánh giá độ chính xác dự báo, huấn luyện lại LightGBM và phân cụm trạm. |
+| `batch/dags/nightly_ml_retrain_dag.py` | **ML-08**: DAG Airflow (`gbfs_nightly_ml_retrain`, chạy định kỳ mỗi **7 ngày** — `timedelta(days=7)`) đánh giá độ chính xác dự báo, huấn luyện lại LightGBM (`--register`), so sánh với Baseline & `models/latest/` trước khi promote, và phân cụm trạm. |
 | `ml/test_*.py` | Bộ kiểm thử đơn vị cho từng module: `test_features.py`, `test_baseline.py`, `test_clustering.py`, `test_forecasting.py`, `test_registry.py`, `test_inference.py`, `test_forecast_accuracy.py`. |
 
 ---
@@ -94,12 +94,14 @@ flowchart LR
   - Hỗ trợ 2 backend: `LocalArtifactStore` (hệ thống file cục bộ cho dev/test) và `S3ArtifactStore` (S3/MinIO/SeaweedFS qua `boto3`, mặc định bucket `models`, endpoint `http://localhost:8333`).
 - **Quản lý phiên bản & Promote**:
   - Mỗi lần đăng ký tạo phiên bản tuần tự `models/vN/` (`v1`, `v2`, ...) chứa 3 file: `model.pkl`, `metrics.json`, `feature_schema.json`.
-  - Nếu mô hình mới có kết quả tốt hơn Baseline, hệ thống tự động sao chép (promote) lên `models/latest/`.
+  - Đồng thời luôn lưu bản sao trọng số cục bộ tại `local_weights_path` (mặc định `ml/artifacts/model.pkl`) để không phụ thuộc hoàn toàn vào S3 khi kiểm thử/suy luận cục bộ.
+  - Chỉ tự động sao chép (promote) lên `models/latest/` khi mô hình mới vượt **Baseline** (`is_better_than_baseline`) **và** vượt **mô hình đang chạy ở `models/latest/`** (`is_better_than_champion`, nếu đã có champion).
+  - Trong `ml/forecasting.py`, dùng cờ `--register` (kèm tùy chọn `--store-dir`, `--write-ch`, `--run-id`) để train, so sánh champion-vs-challenger và đăng ký mô hình.
 - **Ghi nhận Metrics**: Định dạng và ghi các dòng kết quả đánh giá vào bảng ClickHouse `bigdata.model_metrics`.
 
 ### 3.6. Suy luận Thời gian thực (`ml/inference.py`)
 - **Đọc dữ liệu đầu vào (`ClickHouseForecastReader`)**:
-  - Truy vấn `station_status_rt FINAL` (trong khoảng `lookback_minutes`, mặc định `90` phút), `dim_station FINAL` và `weather_latest FINAL` từ ClickHouse.
+  - Truy vấn `station_status_rt FINAL` (các cột `num_bikes_available`, `num_docks_available`, `num_ebikes_available`, `event_ts AS last_reported` trong khoảng `lookback_minutes`, mặc định `90` phút), `dim_station FINAL` và `weather_latest FINAL` (kèm `data_type`, `fetch_time` để ưu tiên `observed` mới nhất) từ ClickHouse.
 - **Chu trình suy luận (`run_once`, `run_loop`)**:
   - Làm tròn mốc thời gian hiện tại xuống bội số 5 phút UTC (`floor_to_bucket`).
   - Nạp mô hình mới nhất từ `models/latest` qua `load_model_bundle`.
@@ -116,6 +118,16 @@ flowchart LR
   - Định dạng bản ghi qua `format_clickhouse_rows` để ghi vào bảng ClickHouse `bigdata.forecast_accuracy`.
   - Hỗ trợ chạy qua CLI với `--synthetic` hoặc file Parquet/CSV (`--forecasts`, `--actuals`, `--output`).
 
+### 3.8. Dashboard Dự báo, Cụm trạm & Cảnh báo sớm (`serving/grafana/`)
+- **Dashboard (`serving/grafana/dashboards/ml_forecast_clusters.json`)**:
+  - **Tổng quan & Cảnh báo sớm**: Số trạm đang có dự báo trong 30 phút gần nhất, số trạm dự báo sắp cạn xe (`pred_bikes <= 2`), số trạm dự báo sắp đầy chỗ (`pred_bikes >= capacity - 2`) và phiên bản mô hình đang chạy.
+  - **Dự báo vs Thực tế & Danh sách cảnh báo**: Biểu đồ chuỗi thời gian so sánh `pred_bikes` (`bigdata.forecast_rt`) theo chân trời 15/30/60 phút với `num_bikes_available` thực tế (`bigdata.station_status_rt`), kèm bảng top 50 trạm có nguy cơ cạn/đầy trong 15–60 phút tới.
+  - **Phân cụm trạm K-Means (`bigdata.station_cluster_batch`)**: Biểu đồ tròn phân bố cụm (`low_activity_residential`, `balanced_commuter`, `high_traffic_hub`), bảng đặc trưng trung bình của từng cụm (`avg_occupancy`, `avg_inflow`, `avg_outflow`, `total_activity`, `peak_ratio`) và bản đồ Geomap theo tọa độ từ `bigdata.v_dim_station`.
+  - **Hiệu năng mô hình (`bigdata.model_metrics`)**: So sánh `MAE`/`RMSE` giữa `lightgbm_forecaster` và `moving_average_baseline` theo chân trời và theo dõi `mae_improvement_pct` qua các phiên bản.
+- **Cảnh báo dự báo (`serving/grafana/provisioning/alerting/rules.yaml`, nhóm `forecast_alerts_5m`)**:
+  - **Rule D (`ml09_forecast_low_bikes`)**: Cảnh báo (`severity: warning`, `for: 5m`, gửi qua `telegram-bigdata`) khi có trạm được dự báo `pred_bikes <= 2` trong 15–60 phút tới.
+  - **Rule E (`ml09_forecast_full_docks`)**: Cảnh báo (`severity: warning`, `for: 5m`, gửi qua `telegram-bigdata`) khi có trạm được dự báo `pred_bikes >= capacity - 2` trong 15–60 phút tới.
+
 ---
 
 ## 4. Kiểm thử (`ml/test_*.py`)
@@ -123,8 +135,25 @@ flowchart LR
 Toàn bộ các module trong `ml/` đều có bộ unit test đi kèm:
 - `ml/test_features.py`: Kiểm tra parity giữa batch và online, tính nhân quả as-of backward.
 - `ml/test_baseline.py`: Kiểm tra `MovingAverageBaseline` và CLI `--synthetic`.
-- `ml/test_clustering.py`: Kiểm tra `build_station_features` và `KMeansClusterer`.
+- `ml/test_clustering.py`: Kiểm tra `build_station_features`, `KMeansClusterer`, schema `station_cluster_batch` và CLI `--synthetic --output-json`.
 - `ml/test_forecasting.py`: Kiểm tra `LightGBMForecaster` và báo cáo so sánh với baseline.
-- `ml/test_registry.py`: Kiểm tra đánh số phiên bản `vN`, promote `latest/` trên `LocalArtifactStore` và format dữ liệu `bigdata.model_metrics`.
-- `ml/test_inference.py`: Kiểm tra `floor_to_bucket`, `build_forecast_rt_rows`, `run_once` và `run_loop` với reader/writer giả lập.
+- `ml/test_registry.py`: Kiểm tra đánh số phiên bản `vN`, promote `latest/` trên `LocalArtifactStore`, lưu `local_weights_path` và format dữ liệu `bigdata.model_metrics`.
+- `ml/test_inference.py`: Kiểm tra `floor_to_bucket`, `build_forecast_rt_rows`, `run_once`, `run_loop` với reader/writer giả lập và câu SQL của `ClickHouseForecastReader` khớp schema ClickHouse.
 - `ml/test_forecast_accuracy.py`: Kiểm tra chuẩn hóa wide/long, khớp `merge_asof`, tính `mae`/`rmse`/`bias` và format dữ liệu `bigdata.forecast_accuracy`.
+
+---
+
+## 5. Đối chiếu Tiến độ Kế hoạch (`ML-1` → `ML-10`)
+
+| Mã | Trạng thái | Ghi chú |
+| :--- | :--- | :--- |
+| `ML-1` | Hoàn thành | `ml/feature_schema.json` (v1.0.0, 23 đặc trưng, 5 cột định danh, 3 nhãn). |
+| `ML-2` | Hoàn thành | `ml/features.py` đảm bảo batch/online parity và tính nhân quả; unit test pass. |
+| `ML-3` | Hoàn thành | `ml/baseline.py`, `ml/evaluation.py`; unit test pass. |
+| `ML-4` | Hoàn thành | `ml/clustering.py` (đã sửa lỗi import `CHWriter` → `ClickHouseWriter` và bổ sung cờ `--synthetic`). |
+| `ML-5` | Hoàn thành | `ml/forecasting.py` (LightGBM đa chân trời 15/30/60m, so sánh baseline). |
+| `ML-6` | Hoàn thành | `ml/registry.py` (Local/S3, so sánh Baseline & `models/latest/`, promote `latest/`, `local_weights_path`, `model_metrics`) và đã nối `--register` vào `ml/forecasting.py` CLI. |
+| `ML-7` | Hoàn thành | `ml/inference.py` (đã sửa tên cột SQL `station_status_rt`, bổ sung `data_type`/`fetch_time` cho `weather_latest`, sửa đọc `model_version`), đóng gói trong `ml/Dockerfile` và service `ml-inference` ở `docker-compose.yml`. |
+| `ML-8` | Một phần | `ml/forecast_accuracy.py` và `batch/dags/nightly_ml_retrain_dag.py` (đã chuyển lịch sang `timedelta(days=7)` và gọi `--register`). Còn thiếu DDL `bigdata.forecast_accuracy` ở `serving/clickhouse/init/030_ml.sql` nếu muốn lưu bảng này vào ClickHouse. |
+| `ML-9` | Hoàn thành | Dashboard `ml_forecast_clusters.json` và cảnh báo `ml09_forecast_low_bikes`, `ml09_forecast_full_docks` trong `serving/grafana/`. |
+| `ML-10` | Chưa bắt đầu | Đánh giá cuối trên dữ liệu thật tích lũy và viết phần ML trong báo cáo tổng kết. |

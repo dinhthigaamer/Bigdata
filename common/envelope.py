@@ -168,7 +168,11 @@ class StationInfoEnvelope(GbfsEnvelope):
 class FreeBikeStatusEnvelope(GbfsEnvelope):
     topic: ClassVar[str] = "vehicle.status"
     record_type: Literal["free_bike_status"] = "free_bike_status"
-    payload: FreeBikeStatus 
+    payload: FreeBikeStatus
+
+    def key(self) -> str:
+        vid = self.payload.vehicle_id or self.payload.bike_id
+        return f"{self.system_id}:{vid}"
     
 # --------------------------------------------------------------- Weather
 class WeatherEnvelope(EnvelopeBase):
@@ -238,7 +242,7 @@ class DlqEnvelope(EnvelopeBase):
 
 # --------------------------------------------------------------- Parse
 AnyEnvelope = Annotated[
-    Union[StationStatusEnvelope, StationInfoEnvelope,
+    Union[StationStatusEnvelope, StationInfoEnvelope, FreeBikeStatusEnvelope,
           WeatherEnvelope, DlqEnvelope, RawEnvelope],
     Field(discriminator="record_type"),
 ]

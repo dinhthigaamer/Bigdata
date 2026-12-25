@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from batch.bronze_to_silver import process_dataset
-from batch.config import BatchConfig, KafkaConfig, S3Config, StorageLayout
+from batch.config import ALL_DATASETS, ALL_TOPICS, TOPIC_TO_DATASET, BatchConfig, KafkaConfig, S3Config, StorageLayout
 from batch.dags.daily_batch_dag import bronze_partition_exists
 from batch.data_quality import generate_daily_report
 from batch.kafka_to_bronze import BRONZE_SCHEMA, _extract_record, read_files
@@ -138,6 +138,11 @@ def _write_bronze_envelopes(cfg: BatchConfig, dataset: str, envs: list, part_dt:
 
 
 class BatchPipelineTests(unittest.TestCase):
+    def test_vehicle_status_is_configured_for_bronze(self) -> None:
+        self.assertEqual(TOPIC_TO_DATASET["vehicle.status"], "vehicle_status")
+        self.assertIn("vehicle.status", ALL_TOPICS)
+        self.assertIn("vehicle_status", ALL_DATASETS)
+
     def test_kafka_to_bronze_skips_dlq_files_and_records(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_local_cfg(tmp)
@@ -262,6 +267,16 @@ class BatchPipelineTests(unittest.TestCase):
 
             stats = read_files(cfg, [str(out_dir / "*.jsonl")])
             self.assertEqual(stats.get("station_status"), 1)
+            self.assertEqual(stats.get("vehicle_status"), 1)
+            self.assertEqual(set(stats), {"station_status", "vehicle_status"})
+
+            vehicle_files = list((cfg.storage.local_root / cfg.storage.bronze_bucket / "vehicle_status").rglob("*.parquet"))
+            self.assertEqual(len(vehicle_files), 1)
+            vehicle_table = pq.read_table(vehicle_files[0])
+            self.assertEqual(vehicle_table.num_rows, 1)
+            self.assertEqual(vehicle_table.column("topic")[0].as_py(), "vehicle.status")
+            self.assertEqual(vehicle_table.column("record_type")[0].as_py(), "free_bike_status")
+            self.assertIn('"bike_id":"b1"', vehicle_table.column("raw_envelope")[0].as_py())
 
             corrupt_dir = cfg.storage.local_root / cfg.storage.bronze_bucket / "station_status" / "year=2026" / "month=11" / "day=10" / "hour=15"
             corrupt_dir.mkdir(parents=True, exist_ok=True)
@@ -270,6 +285,39 @@ class BatchPipelineTests(unittest.TestCase):
             silver_stats = process_dataset(cfg, "station_status", target_date="2026-11-10")
             self.assertEqual(len(silver_stats["corrupt_files"]), 1)
             self.assertEqual(silver_stats["silver_rows_written"], 1)
+
+    def test_bronze_to_silver_chunked_streaming_and_date_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_local_cfg(tmp)
+            t10 = datetime(2026, 11, 10, 10, 0, tzinfo=timezone.utc)
+            t08 = datetime(2026, 11, 8, 10, 0, tzinfo=timezone.utc)
+
+            # Ngày cũ 2026-11-08 (phải được bỏ qua khi target_date="2026-11-10")
+            _write_bronze_envelopes(cfg, "station_status", [_status_envelope("st-old", last_reported=t08, snapshot_ts=t08)], t08)
+
+            # Ngày 2026-11-10 chia thành nhiều bản ghi có trùng lặp và 1 dòng lỗi
+            envs = [
+                _status_envelope("st-1", bikes=1, last_reported=t10, snapshot_ts=t10, ingest_ts=t10),
+                _status_envelope("st-1", bikes=9, last_reported=t10, snapshot_ts=t10, ingest_ts=t10 + timedelta(seconds=10)),
+                _status_envelope("st-2", bikes=3, last_reported=t10, snapshot_ts=t10),
+                _status_envelope("st-3", bikes=4, last_reported=t10 + timedelta(minutes=5), snapshot_ts=t10 + timedelta(minutes=5)),
+                _status_envelope("st-bad", bikes=0, last_reported=None, snapshot_ts=t10),
+            ]
+            _write_bronze_envelopes(cfg, "station_status", envs[:3], t10)
+            _write_bronze_envelopes(cfg, "station_status", envs[3:], t10 + timedelta(hours=1))
+
+            stats = process_dataset(cfg, "station_status", target_date="2026-11-10", chunk_size=2)
+            self.assertEqual(stats["bronze_rows"], 5)
+            self.assertEqual(stats["valid_rows"], 4)
+            self.assertEqual(stats["quarantined_rows"], 1)
+            self.assertEqual(stats["duplicates_removed"], 1)
+            self.assertEqual(stats["silver_rows_written"], 3)
+
+            out_file = cfg.storage.local_root / cfg.storage.silver_bucket / "station_status" / "date=2026-11-10" / "data.parquet"
+            df = pq.read_table(str(out_file)).to_pandas()
+            st1 = df[df["station_id"] == "st-1"].iloc[0]
+            self.assertEqual(int(st1["num_bikes_available"]), 9)
+            self.assertFalse((cfg.storage.local_root / cfg.storage.silver_bucket / "station_status" / "date=2026-11-08").exists())
 
 
 if __name__ == "__main__":

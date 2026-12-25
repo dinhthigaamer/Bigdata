@@ -16,6 +16,7 @@ from batch.storage import (
     read_parquet_dir,
     resolve_pyarrow_fs_and_path,
 )
+from common.virtual_station import get_operator
 
 log = logging.getLogger("gbfs.batch.clickhouse")
 
@@ -39,8 +40,15 @@ def hourly_df_to_flow_batch_rows(
         min_bikes = int(round(avg_bikes)) if min_raw is None or pd.isna(min_raw) else int(round(float(min_raw)))
         max_bikes = int(round(avg_bikes)) if max_raw is None or pd.isna(max_raw) else int(round(float(max_raw)))
 
+        sys_id = str(r["system_id"])
+        op_raw = r.get("operator")
+        h3_raw = r.get("h3_cell")
+        is_virt_raw = r.get("is_virtual")
+        lb_cnt = r.get("avg_low_battery_count")
+        lb_rat = r.get("avg_low_battery_ratio")
+
         rows.append({
-            "system_id": str(r["system_id"]),
+            "system_id": sys_id,
             "station_id": str(r["station_id"]),
             "hour_ts": hour_ts,
             "bikes_in": max(0, int(r.get("returns") or 0)),
@@ -51,6 +59,11 @@ def hourly_df_to_flow_batch_rows(
             "max_bikes": max(0, max_bikes),
             "empty_minutes": min(60, max(0, int(round(float(r.get("zero_bike_minutes") or 0.0))))),
             "full_minutes": min(60, max(0, int(round(float(r.get("zero_dock_minutes") or 0.0))))),
+            "operator": get_operator(sys_id) if op_raw is None or pd.isna(op_raw) else str(op_raw),
+            "h3_cell": None if h3_raw is None or pd.isna(h3_raw) else str(h3_raw),
+            "is_virtual": 0 if is_virt_raw is None or pd.isna(is_virt_raw) else (1 if bool(is_virt_raw) else 0),
+            "low_battery_count": 0.0 if lb_cnt is None or pd.isna(lb_cnt) else float(lb_cnt),
+            "low_battery_ratio": 0.0 if lb_rat is None or pd.isna(lb_rat) else float(lb_rat),
             "computed_at": ts_now,
         })
     return rows

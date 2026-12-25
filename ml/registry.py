@@ -18,6 +18,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from ml.forecasting import DEFAULT_SCHEMA_PATH, LightGBMForecaster
 
+DEFAULT_LOCAL_WEIGHTS_PATH = Path(__file__).resolve().parent / "artifacts" / "model.pkl"
 _VERSION_RE = re.compile(r"^v(\d+)$")
 
 
@@ -145,6 +146,37 @@ def is_better_than_baseline(
     return (sum(improvements) / len(improvements)) > 0.0
 
 
+def _mean_metric(
+    entries: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]],
+    key: str,
+) -> float | None:
+    if isinstance(entries, Mapping) and "overall" in entries and key in entries["overall"]:
+        return float(entries["overall"][key])
+    vals = [float(row[key]) for _, row in _iter_comparison_entries(entries) if key in row]
+    if not vals:
+        return None
+    return sum(vals) / len(vals)
+
+
+def is_better_than_champion(
+    candidate_comparison: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]],
+    champion_metrics: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]] | None,
+    *,
+    candidate_key: str = "model_mae",
+    champion_key: str = "mae",
+) -> bool:
+    """Return True if candidate mean error is strictly lower than current `models/latest`."""
+    if not champion_metrics:
+        return True
+    cand_val = _mean_metric(candidate_comparison, candidate_key)
+    champ_val = _mean_metric(champion_metrics, champion_key)
+    if champ_val is None:
+        return True
+    if cand_val is None:
+        return False
+    return cand_val < champ_val
+
+
 @dataclass(frozen=True)
 class RegistrationResult:
     """Summary of a model registration run."""
@@ -154,6 +186,7 @@ class RegistrationResult:
     version_prefix: str
     latest_prefix: str | None
     metrics_payload: dict[str, Any]
+    local_weights_path: str
 
 
 def register_model(
@@ -166,11 +199,21 @@ def register_model(
     schema_path: Path = DEFAULT_SCHEMA_PATH,
     version: str | None = None,
     evaluated_at: datetime | None = None,
+    local_weights_path: str | Path = DEFAULT_LOCAL_WEIGHTS_PATH,
+    champion_metrics: Mapping[str, Mapping[str, Any]] | Sequence[Mapping[str, Any]] | None = None,
 ) -> RegistrationResult:
-    """Serialize model, metrics, and schema to `models/vN/` and promote if better."""
+    """Serialize model, metrics, and schema to `models/vN/` and promote if better.
+
+    Always writes the serialized model weights to `local_weights_path` so that
+    model weights remain available locally without depending on S3 storage.
+    Promotes to `models/latest/` only when the candidate beats the baseline and
+    (if provided) strictly beats the current champion model's MAE.
+    """
     ver = version or next_version(store)
     ts = evaluated_at or datetime.now(timezone.utc)
     beats_baseline = is_better_than_baseline(comparison)
+    beats_champion = is_better_than_champion(comparison, champion_metrics)
+    should_promote = beats_baseline and beats_champion
 
     metrics_payload: dict[str, Any] = {
         "model_name": model_name,
@@ -178,12 +221,21 @@ def register_model(
         "run_id": run_id,
         "evaluated_at": ts.isoformat(),
         "beats_baseline": beats_baseline,
+        "beats_champion": beats_champion,
         "comparison": dict(comparison) if isinstance(comparison, Mapping) else list(comparison),
     }
+    if champion_metrics is not None:
+        metrics_payload["champion_metrics"] = (
+            dict(champion_metrics) if isinstance(champion_metrics, Mapping) else list(champion_metrics)
+        )
 
     model_bytes = pickle.dumps(forecaster)
     metrics_bytes = json.dumps(metrics_payload, indent=2).encode("utf-8")
     schema_bytes = Path(schema_path).read_bytes()
+
+    weights_file = Path(local_weights_path)
+    weights_file.parent.mkdir(parents=True, exist_ok=True)
+    weights_file.write_bytes(model_bytes)
 
     ver_prefix = f"models/{ver}"
     store.put_bytes(f"{ver_prefix}/model.pkl", model_bytes)
@@ -191,7 +243,7 @@ def register_model(
     store.put_bytes(f"{ver_prefix}/feature_schema.json", schema_bytes)
 
     latest_prefix: str | None = None
-    if beats_baseline:
+    if should_promote:
         latest_prefix = "models/latest"
         store.put_bytes(f"{latest_prefix}/model.pkl", model_bytes)
         store.put_bytes(f"{latest_prefix}/metrics.json", metrics_bytes)
@@ -204,10 +256,11 @@ def register_model(
 
     return RegistrationResult(
         version=ver,
-        promoted_to_latest=beats_baseline,
+        promoted_to_latest=should_promote,
         version_prefix=ver_prefix,
         latest_prefix=latest_prefix,
         metrics_payload=metrics_payload,
+        local_weights_path=str(weights_file),
     )
 
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 
 from ml.forecasting import LightGBMForecaster, _make_synthetic_dataset, run_forecasting_experiment
-from ml.inference import HORIZONS, floor_to_bucket, run_loop, run_once
+from ml.inference import ClickHouseForecastReader, HORIZONS, floor_to_bucket, run_loop, run_once
 from ml.registry import LocalArtifactStore, register_model
 
 
@@ -149,3 +149,31 @@ def test_run_once_handles_empty_status(tmp_path: Path) -> None:
     assert res.stations_scored == 0
     assert res.rows_written == 0
     assert writer.batches == []
+
+
+def test_clickhouse_reader_sql_matches_schema() -> None:
+    queries: list[str] = []
+
+    class _FakeResult:
+        result_rows: list = []
+        column_names: list[str] = []
+
+    class _FakeClient:
+        def query(self, sql: str, parameters=None):
+            queries.append(sql)
+            return _FakeResult()
+
+    reader = ClickHouseForecastReader(_FakeClient(), database="bigdata")
+    now = datetime(2026, 12, 16, 12, 5, 0, tzinfo=timezone.utc)
+    reader.read_station_status_rt(now - timedelta(minutes=60), now)
+    reader.read_station_info()
+    reader.read_weather_latest(now - timedelta(minutes=120), now)
+
+    status_sql, info_sql, weather_sql = queries
+    assert "num_bikes_available" in status_sql
+    assert "is_virtual" in status_sql
+    assert "bikes_available AS" not in status_sql
+    assert "is_virtual" in info_sql
+    assert "data_type" in weather_sql
+    assert "fetch_time" in weather_sql
+    assert "DateTime('UTC')" in weather_sql

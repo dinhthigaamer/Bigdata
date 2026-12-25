@@ -9,6 +9,7 @@ from ml.forecasting import LightGBMForecaster, run_forecasting_experiment
 from ml.registry import (
     LocalArtifactStore,
     is_better_than_baseline,
+    is_better_than_champion,
     load_model_bundle,
     log_metrics_to_clickhouse,
     next_version,
@@ -56,10 +57,13 @@ def test_register_model_promotes_when_better_and_loads_bundle(tmp_path: Path) ->
         result["test_comparison"],
         store,
         run_id="run-001",
+        local_weights_path=tmp_path / "external" / "model.pkl",
     )
 
     assert reg.version == "v1"
     assert reg.promoted_to_latest is True
+    assert (tmp_path / "external" / "model.pkl").exists()
+    assert reg.local_weights_path == str(tmp_path / "external" / "model.pkl")
     assert (tmp_path / "models/v1/model.pkl").exists()
     assert (tmp_path / "models/v1/metrics.json").exists()
     assert (tmp_path / "models/v1/feature_schema.json").exists()
@@ -96,10 +100,12 @@ def test_register_model_skips_latest_when_worse_than_baseline(tmp_path: Path) ->
         worse_comparison,
         store,
         run_id="run-002",
+        local_weights_path=tmp_path / "external_worse" / "model.pkl",
     )
 
     assert reg.version == "v1"
     assert reg.promoted_to_latest is False
+    assert (tmp_path / "external_worse" / "model.pkl").exists()
     assert (tmp_path / "models/v1/model.pkl").exists()
     assert not (tmp_path / "models/latest/model.pkl").exists()
 
@@ -142,3 +148,81 @@ def test_to_model_metrics_rows_and_clickhouse_logging() -> None:
     written = log_metrics_to_clickhouse(rows, writer=writer)
     assert written == 6
     assert len(writer.written) == 6
+
+
+def test_champion_comparison_controls_promotion(tmp_path: Path) -> None:
+    df = _make_synthetic_dataset(n_steps=120)
+    forecaster = LightGBMForecaster().fit(df)
+    store = LocalArtifactStore(tmp_path)
+
+    cmp_v1 = [
+        {
+            "horizon_min": 15,
+            "baseline_mae": 2.0,
+            "model_mae": 1.0,
+            "mae_improvement_pct": 50.0,
+            "baseline_rmse": 2.5,
+            "model_rmse": 1.2,
+            "rmse_improvement_pct": 52.0,
+        }
+    ]
+    reg1 = register_model(
+        forecaster, cmp_v1, store, run_id="run-v1", local_weights_path=tmp_path / "w1.pkl"
+    )
+    assert reg1.promoted_to_latest is True
+
+    # Challenger beats baseline (1.5 < 2.0) but is WORSE than champion (1.5 > 1.0)
+    cmp_v2_worse = [
+        {
+            "horizon_min": 15,
+            "baseline_mae": 2.0,
+            "model_mae": 1.5,
+            "mae_improvement_pct": 25.0,
+            "baseline_rmse": 2.5,
+            "model_rmse": 1.8,
+            "rmse_improvement_pct": 28.0,
+        }
+    ]
+    champion_metrics = {"15m": {"mae": 1.0, "rmse": 1.2}}
+    assert is_better_than_champion(cmp_v2_worse, champion_metrics) is False
+
+    reg2 = register_model(
+        forecaster,
+        cmp_v2_worse,
+        store,
+        run_id="run-v2",
+        local_weights_path=tmp_path / "w2.pkl",
+        champion_metrics=champion_metrics,
+    )
+    assert reg2.version == "v2"
+    assert reg2.promoted_to_latest is False
+    assert reg2.metrics_payload["beats_baseline"] is True
+    assert reg2.metrics_payload["beats_champion"] is False
+    latest_ptr = json.loads((tmp_path / "models/latest/latest.json").read_text())
+    assert latest_ptr["version"] == "v1"
+
+    # Challenger beats both baseline and champion (0.8 < 1.0)
+    cmp_v3_better = [
+        {
+            "horizon_min": 15,
+            "baseline_mae": 2.0,
+            "model_mae": 0.8,
+            "mae_improvement_pct": 60.0,
+            "baseline_rmse": 2.5,
+            "model_rmse": 1.0,
+            "rmse_improvement_pct": 60.0,
+        }
+    ]
+    assert is_better_than_champion(cmp_v3_better, champion_metrics) is True
+    reg3 = register_model(
+        forecaster,
+        cmp_v3_better,
+        store,
+        run_id="run-v3",
+        local_weights_path=tmp_path / "w3.pkl",
+        champion_metrics=champion_metrics,
+    )
+    assert reg3.version == "v3"
+    assert reg3.promoted_to_latest is True
+    latest_ptr = json.loads((tmp_path / "models/latest/latest.json").read_text())
+    assert latest_ptr["version"] == "v3"

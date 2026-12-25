@@ -109,12 +109,12 @@ try:
 
         silver_to_gold = BashOperator(
             task_id="silver_to_gold",
-            bash_command="cd /opt/workspace && python -m batch.silver_to_gold --date {{ ds }}",
+            bash_command='cd /opt/workspace && python -m batch.silver_to_gold --date {{ ds }} $([ "${BATCH_SKIP_PROFILE_24H:-false}" = "true" ] && echo "--skip-profile")',
         )
 
         forecast_features = BashOperator(
             task_id="forecast_features",
-            bash_command="cd /opt/workspace && python -m batch.forecast_features --date {{ ds }}",
+            bash_command='cd /opt/workspace && if [ "${BATCH_SKIP_ML_FEATURES:-true}" = "true" ]; then echo "Skipping forecast_features (BATCH_SKIP_ML_FEATURES=true)"; else python -m batch.forecast_features --date {{ ds }}; fi',
         )
 
         gold_to_clickhouse = BashOperator(

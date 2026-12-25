@@ -3,13 +3,10 @@ import argparse
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import pandas as pd
 import pyarrow as pa
-import pyarrow.fs as pafs
-import pyarrow.parquet as pq
 
 from batch.config import (
     MAX_GAP_MINUTES_FOR_DELTA,
@@ -23,7 +20,9 @@ from batch.storage import (
     list_date_partitions,
     read_parquet_dir,
     resolve_pyarrow_fs_and_path,
+    write_parquet_partition_atomic,
 )
+from common.virtual_station import get_operator
 
 log = logging.getLogger("gbfs.batch.gold")
 
@@ -46,6 +45,12 @@ HOURLY_COLUMNS = [
     "zero_dock_minutes",
     "ebike_ratio",
     "truck_filter_count",
+    "operator",
+    "h3_cell",
+    "is_virtual",
+    "avg_low_battery_count",
+    "avg_low_battery_ratio",
+    "empty_cell_flag",
 ]
 
 HOUR_COL_NAMES = [f"h{h:02d}" for h in range(24)]
@@ -134,13 +139,36 @@ def compute_station_hourly(status_df: pd.DataFrame, info_df: pd.DataFrame) -> pd
 
     obs_minutes = gap_min.where(valid_step, POLL_INTERVAL_MINUTES).astype("float64")
     is_installed = df["is_installed"].fillna(True).astype(bool) if "is_installed" in df.columns else True
+    df["is_virtual"] = df["is_virtual"].fillna(False).astype(bool) if "is_virtual" in df.columns else False
+    df["operator"] = (
+        df["operator"].fillna(df["system_id"].map(get_operator))
+        if "operator" in df.columns
+        else df["system_id"].map(get_operator)
+    )
+    if "h3_cell" not in df.columns:
+        df["h3_cell"] = None
+    df["low_battery_count"] = (
+        pd.to_numeric(df["low_battery_count"], errors="coerce").fillna(0.0)
+        if "low_battery_count" in df.columns
+        else 0.0
+    )
+    df["low_battery_ratio"] = (
+        pd.to_numeric(df["low_battery_ratio"], errors="coerce").fillna(0.0)
+        if "low_battery_ratio" in df.columns
+        else 0.0
+    )
+
     bikes = df["num_bikes_available"].astype("float64")
-    docks = df["num_docks_available"].fillna(0).astype("float64") if "num_docks_available" in df.columns else 0.0
+    docks = (
+        pd.to_numeric(df["num_docks_available"], errors="coerce").astype("float64")
+        if "num_docks_available" in df.columns
+        else pd.Series(float("nan"), index=df.index, dtype="float64")
+    )
     disabled_bikes = df["num_bikes_disabled"].fillna(0).astype("float64") if "num_bikes_disabled" in df.columns else 0.0
     disabled_docks = df["num_docks_disabled"].fillna(0).astype("float64") if "num_docks_disabled" in df.columns else 0.0
 
     df["zero_bike_minutes"] = obs_minutes.where(is_installed & (bikes == 0), 0.0)
-    df["zero_dock_minutes"] = obs_minutes.where(is_installed & (docks == 0), 0.0)
+    df["zero_dock_minutes"] = obs_minutes.where(is_installed & (~df["is_virtual"]) & docks.notna() & (docks == 0), 0.0)
 
     info_latest = _latest_station_info(info_df)
     if not info_latest.empty:
@@ -150,11 +178,12 @@ def compute_station_hourly(status_df: pd.DataFrame, info_df: pd.DataFrame) -> pd
     else:
         eff_cap = pd.Series(float("nan"), index=df.index, dtype="float64")
 
-    reported_total = (bikes.fillna(0) + docks + disabled_bikes + disabled_docks).astype("float64")
+    reported_total = (bikes.fillna(0) + docks.fillna(0) + disabled_bikes + disabled_docks).astype("float64")
     eff_cap = eff_cap.where(eff_cap.notna() & (eff_cap > 0), reported_total)
+    eff_cap = eff_cap.where(~df["is_virtual"], float("nan"))
     df["capacity"] = eff_cap.astype("float64")
 
-    occ = (bikes / eff_cap).where(eff_cap > 0)
+    occ = (bikes / eff_cap).where((~df["is_virtual"]) & (eff_cap > 0))
     df["occupancy_rate"] = occ.clip(lower=0.0, upper=1.0).astype("float64")
 
     if "num_ebikes_available" in df.columns:
@@ -182,9 +211,17 @@ def compute_station_hourly(status_df: pd.DataFrame, info_df: pd.DataFrame) -> pd
             zero_dock_minutes=("zero_dock_minutes", "sum"),
             ebike_ratio=("ebike_ratio", "mean"),
             truck_filter_count=("truck_filter_count", "sum"),
+            operator=("operator", "last"),
+            h3_cell=("h3_cell", "last"),
+            is_virtual=("is_virtual", "max"),
+            avg_low_battery_count=("low_battery_count", "mean"),
+            avg_low_battery_ratio=("low_battery_ratio", "mean"),
         )
     )
     agg["net_flow"] = (agg["returns"] - agg["rentals"]).astype("int64")
+    agg["empty_cell_flag"] = (agg["min_bikes_available"] == 0).astype("int64")
+    agg["is_virtual"] = agg["is_virtual"].astype(bool)
+    agg["h3_cell"] = agg["h3_cell"].where(agg["h3_cell"].notna(), None).astype(object)
     for int_col in (
         "hour_utc",
         "obs_count",
@@ -194,9 +231,20 @@ def compute_station_hourly(status_df: pd.DataFrame, info_df: pd.DataFrame) -> pd
         "min_bikes_available",
         "max_bikes_available",
         "truck_filter_count",
+        "empty_cell_flag",
     ):
         agg[int_col] = agg[int_col].astype("int64")
-    for flt_col in ("avg_bikes_available", "avg_docks_available", "capacity", "occupancy_rate", "zero_bike_minutes", "zero_dock_minutes", "ebike_ratio"):
+    for flt_col in (
+        "avg_bikes_available",
+        "avg_docks_available",
+        "capacity",
+        "occupancy_rate",
+        "zero_bike_minutes",
+        "zero_dock_minutes",
+        "ebike_ratio",
+        "avg_low_battery_count",
+        "avg_low_battery_ratio",
+    ):
         agg[flt_col] = agg[flt_col].astype("float64")
     return agg[HOURLY_COLUMNS]
 
@@ -254,7 +302,7 @@ def compute_station_profile_24h(hourly_df: pd.DataFrame, info_df: pd.DataFrame) 
     return combined[PROFILE_COLUMNS]
 
 
-def run_silver_to_gold(cfg: BatchConfig, target_date: Optional[str] = None) -> Dict[str, object]:
+def run_silver_to_gold(cfg: BatchConfig, target_date: Optional[str] = None, skip_profile: bool = False) -> Dict[str, object]:
     """Chạy tổng hợp Silver -> Gold (`station_hourly` + `station_profile_24h`)."""
     status_dates = list_date_partitions(cfg, "silver", "station_status")
     dates_to_process = [target_date] if target_date else status_dates
@@ -292,39 +340,28 @@ def run_silver_to_gold(cfg: BatchConfig, target_date: Optional[str] = None) -> D
             continue
 
         g_fs, g_part_dir = resolve_pyarrow_fs_and_path(cfg, "gold", "station_hourly", f"date={ev_date}")
-        if isinstance(g_fs, pafs.LocalFileSystem):
-            Path(g_part_dir).mkdir(parents=True, exist_ok=True)
-        out_path = f"{g_part_dir}/data.parquet"
-        pq.write_table(
-            pa.Table.from_pandas(hourly_df, preserve_index=False),
-            out_path,
-            filesystem=g_fs,
-            compression="snappy",
+        out_path = write_parquet_partition_atomic(
+            g_fs, g_part_dir, pa.Table.from_pandas(hourly_df, preserve_index=False), filename="data.parquet"
         )
         hourly_rows_written += int(len(hourly_df))
         processed_dates.append(ev_date)
         log.info("[Gold:station_hourly:%s] +%d dòng -> %s", ev_date, len(hourly_df), out_path)
 
     # Tái tổng hợp station_profile_24h từ toàn bộ station_hourly đang có
-    h_fs, h_root = resolve_pyarrow_fs_and_path(cfg, "gold", "station_hourly")
-    all_hourly_df = read_parquet_dir(h_fs, h_root)
     profile_rows = 0
-    if not all_hourly_df.empty:
-        all_info_df = _load_station_info_for_date(cfg, None)
-        profile_df = compute_station_profile_24h(all_hourly_df, all_info_df)
+    if not skip_profile:
+        h_fs, h_root = resolve_pyarrow_fs_and_path(cfg, "gold", "station_hourly")
+        all_hourly_df = read_parquet_dir(h_fs, h_root)
+        if not all_hourly_df.empty:
+            all_info_df = _load_station_info_for_date(cfg, None)
+            profile_df = compute_station_profile_24h(all_hourly_df, all_info_df)
 
-        p_fs, p_dir = resolve_pyarrow_fs_and_path(cfg, "gold", "station_profile_24h")
-        if isinstance(p_fs, pafs.LocalFileSystem):
-            Path(p_dir).mkdir(parents=True, exist_ok=True)
-        profile_path = f"{p_dir}/data.parquet"
-        pq.write_table(
-            pa.Table.from_pandas(profile_df, preserve_index=False),
-            profile_path,
-            filesystem=p_fs,
-            compression="snappy",
-        )
-        profile_rows = int(len(profile_df))
-        log.info("[Gold:station_profile_24h] %d trạm -> %s", profile_rows, profile_path)
+            p_fs, p_dir = resolve_pyarrow_fs_and_path(cfg, "gold", "station_profile_24h")
+            profile_path = write_parquet_partition_atomic(
+                p_fs, p_dir, pa.Table.from_pandas(profile_df, preserve_index=False), filename="data.parquet"
+            )
+            profile_rows = int(len(profile_df))
+            log.info("[Gold:station_profile_24h] %d trạm -> %s", profile_rows, profile_path)
 
     return {
         "dates_processed": processed_dates,
@@ -336,12 +373,13 @@ def run_silver_to_gold(cfg: BatchConfig, target_date: Optional[str] = None) -> D
 def main() -> None:
     ap = argparse.ArgumentParser(description="BAT-T5: Tổng hợp Silver -> Gold (station_hourly & station_profile_24h)")
     ap.add_argument("--date", default=None, help="Ngày cần tổng hợp (YYYY-MM-DD); bỏ trống để chạy tất cả ngày Silver")
+    ap.add_argument("--skip-profile", action="store_true", help="Bỏ qua tái tổng hợp station_profile_24h")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = load_config()
     ensure_local_layout(cfg)
-    stats = run_silver_to_gold(cfg, target_date=args.date)
+    stats = run_silver_to_gold(cfg, target_date=args.date, skip_profile=args.skip_profile)
     print("\nTổng kết silver_to_gold:", json.dumps(stats, indent=2, ensure_ascii=False))
 
 

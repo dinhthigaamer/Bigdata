@@ -1,0 +1,297 @@
+{
+  "uid": "region-operator-compare",
+  "title": "So sánh vùng, hãng và nhịp theo giờ",
+  "description": "So sánh Veo theo vùng và Veo/Lime theo hãng trong cùng ô H3, kèm demo nhịp theo giờ và thời tiết",
+  "tags": [
+    "bigdata",
+    "multimodal",
+    "comparison",
+    "veo",
+    "lime",
+    "weather"
+  ],
+  "editable": true,
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "browser",
+  "refresh": "1m",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "graphTooltip": 1,
+  "templating": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 100,
+      "type": "row",
+      "title": "Nhóm 1 — So sánh vùng: Veo Bronx (veo-nyc) vs Veo Queens (veo-nyq)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Số xe khả dụng theo thời gian (Veo Bronx vs Queens)",
+      "description": "Tổng số xe khả dụng theo bucket 5 phút (gom argMax theo trạm trước khi sum để tránh cộng trùng).",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n    bucket AS time,\n    system_id,\n    sum(num_bikes_available) AS bikes\nFROM (\n    SELECT\n        toStartOfInterval(event_ts, INTERVAL 5 minute) AS bucket,\n        system_id,\n        station_id,\n        argMax(num_bikes_available, event_ts) AS num_bikes_available\n    FROM bigdata.station_status_rt\n    WHERE $__timeFilter(event_ts) AND system_id IN ('veo-nyc', 'veo-nyq')\n    GROUP BY bucket, system_id, station_id\n)\nGROUP BY bucket, system_id\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Mức biến động theo hãng và vùng (Veo Bronx vs Queens)",
+      "description": "Tổng hoạt động (bikes_in + bikes_out) và tổng |net_flow| theo giờ từ Query Fusion.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n    f.hour_ts AS time,\n    d.operator AS operator,\n    d.district AS region,\n    sum(f.bikes_in + f.bikes_out) AS total_activity,\n    sum(abs(f.net_flow)) AS abs_net_flow\nFROM bigdata.v_station_flow_hourly(t_from = $__fromTime, t_to = $__toTime) AS f\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE f.system_id IN ('veo-nyc', 'veo-nyq')\nGROUP BY time, operator, region\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "fillOpacity": 15
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Số ô H3 trống theo giờ (Veo Bronx vs Queens)",
+      "description": "Số ô H3 từng có bản ghi 0 xe khả dụng trong mỗi giờ.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n    toStartOfHour(event_ts) AS time,\n    system_id,\n    uniqExactIf(station_id, num_bikes_available = 0) AS empty_cells\nFROM bigdata.station_status_rt\nWHERE $__timeFilter(event_ts) AND system_id IN ('veo-nyc', 'veo-nyq')\nGROUP BY time, system_id\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 50
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 200,
+      "type": "row",
+      "title": "Nhóm 2 — So sánh hãng trong cùng ô H3: Lime vs Veo",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 17
+      }
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Tỷ trọng xe theo hãng trong các ô H3",
+      "description": "So sánh số xe Veo và Lime trên cùng ô H3.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 18
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n    d.h3_cell AS h3_cell,\n    d.district AS district,\n    sumIf(l.num_bikes_available, d.operator = 'veo') AS veo_bikes,\n    sumIf(l.num_bikes_available, d.operator = 'lime') AS lime_bikes,\n    round(100.0 * sumIf(l.num_bikes_available, d.operator = 'lime') / greatest(sum(l.num_bikes_available), 1), 1) AS lime_share_pct\nFROM bigdata.station_latest AS l FINAL\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE l.is_virtual = 1 AND d.h3_cell IS NOT NULL AND d.h3_cell != ''\n  AND d.operator IN ('veo', 'lime')\nGROUP BY d.h3_cell, d.district\nHAVING veo_bikes > 0 OR lime_bikes > 0\nORDER BY (veo_bikes + lime_bikes) DESC\nLIMIT 30"
+        }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Ô H3 mà cả Lime và Veo đều hết xe",
+      "description": "Các ô H3 có cả 2 hãng hoạt động nhưng hiện tại đều có 0 xe khả dụng.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 18
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "sql",
+          "format": 1,
+          "rawSql": "SELECT\n    d.h3_cell AS h3_cell,\n    d.district AS district,\n    sumIf(l.num_bikes_available, d.operator = 'veo') AS veo_bikes,\n    sumIf(l.num_bikes_available, d.operator = 'lime') AS lime_bikes,\n    max(l.event_ts) AS last_event_ts\nFROM bigdata.station_latest AS l FINAL\nINNER JOIN bigdata.v_dim_station AS d USING (system_id, station_id)\nWHERE l.is_virtual = 1 AND d.h3_cell IS NOT NULL AND d.h3_cell != ''\n  AND d.operator IN ('veo', 'lime')\nGROUP BY d.h3_cell, d.district\nHAVING uniqExact(d.operator) >= 2 AND veo_bikes = 0 AND lime_bikes = 0\nORDER BY last_event_ts DESC"
+        }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 300,
+      "type": "row",
+      "title": "Nhóm 3 — Nhịp theo giờ & thời tiết (Chỉ demo)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Nhịp theo giờ theo hãng & thời tiết (Chuẩn hóa theo quy mô đội xe)",
+      "description": "Minh họa khả năng của pipeline — dữ liệu chỉ khoảng 3 ngày mùa đông dịp Giáng sinh, không phải kết luận về nhu cầu đi lại.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse-ds"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 28
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n    toTimeZone(f.hour_ts, 'America/New_York') AS time,\n    f.operator AS operator,\n    sum(f.bikes_in + f.bikes_out) / greatest(avg(f.avg_bikes), 1) AS normalized_activity\nFROM bigdata.v_station_flow_hourly(t_from = $__fromTime, t_to = $__toTime) AS f\nGROUP BY time, operator\nORDER BY time"
+        },
+        {
+          "refId": "B",
+          "queryType": "sql",
+          "format": 0,
+          "rawSql": "SELECT\n    toTimeZone(time, 'America/New_York') AS time,\n    temperature_2m,\n    precipitation\nFROM bigdata.weather_latest FINAL\nWHERE location_id = 'nyc' AND data_type = 'observed'\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    }
+  ]
+}

@@ -4,13 +4,10 @@ import json
 import logging
 import math
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import pandas as pd
 import pyarrow as pa
-import pyarrow.fs as pafs
-import pyarrow.parquet as pq
 
 from batch.config import (
     FEATURE_BUCKET_MINUTES,
@@ -23,6 +20,7 @@ from batch.storage import (
     list_date_partitions,
     read_parquet_dir,
     resolve_pyarrow_fs_and_path,
+    write_parquet_partition_atomic,
 )
 
 log = logging.getLogger("gbfs.batch.features")
@@ -167,6 +165,11 @@ def build_forecast_features_for_date(
     )
     disabled_b = pd.to_numeric(st["num_bikes_disabled"], errors="coerce").fillna(0.0) if "num_bikes_disabled" in st.columns else 0.0
     disabled_d = pd.to_numeric(st["num_docks_disabled"], errors="coerce").fillna(0.0) if "num_docks_disabled" in st.columns else 0.0
+    st["is_virtual"] = (
+        st["is_virtual"].fillna(False).astype(bool)
+        if "is_virtual" in st.columns
+        else False
+    )
     st["reported_total"] = (st["bikes_available"].fillna(0.0) + st["docks_available"].fillna(0.0) + disabled_b + disabled_d).astype("float64")
 
     st = st.sort_values(["last_reported", "system_id", "station_id"], kind="mergesort").drop_duplicates(
@@ -194,7 +197,7 @@ def build_forecast_features_for_date(
     if grid.empty:
         return pd.DataFrame(columns=FEATURE_COLUMNS)
 
-    cur_cols = ["system_id", "station_id", "last_reported", "bikes_available", "docks_available", "ebikes_available", "reported_total"]
+    cur_cols = ["system_id", "station_id", "last_reported", "bikes_available", "docks_available", "ebikes_available", "reported_total", "is_virtual"]
     base = pd.merge_asof(
         grid,
         st[cur_cols],
@@ -217,9 +220,11 @@ def build_forecast_features_for_date(
         cap = pd.to_numeric(base["capacity"], errors="coerce").astype("float64")
     else:
         cap = pd.Series(float("nan"), index=base.index, dtype="float64")
+    is_virt = base["is_virtual"].fillna(False).astype(bool)
     eff_cap = cap.where(cap.notna() & (cap > 0), base["reported_total"])
+    eff_cap = eff_cap.where(~is_virt, float("nan"))
     base["capacity"] = eff_cap.astype("float64")
-    base["occupancy_rate"] = (base["bikes_available"] / eff_cap).where(eff_cap > 0).clip(lower=0.0, upper=1.0).astype("float64")
+    base["occupancy_rate"] = (base["bikes_available"] / eff_cap).where((~is_virt) & (eff_cap > 0)).clip(lower=0.0, upper=1.0).astype("float64")
 
     for lag_m in (5, 15, 30, 60):
         base[f"lag_{lag_m}m_bikes"] = _asof_station_bikes(base, st, offset_minutes=-lag_m, tolerance_minutes=10)
@@ -313,14 +318,8 @@ def run_forecast_features(
             continue
 
         g_fs, g_dir = resolve_pyarrow_fs_and_path(cfg, "gold", "forecast_features", f"date={ev_date}")
-        if isinstance(g_fs, pafs.LocalFileSystem):
-            Path(g_dir).mkdir(parents=True, exist_ok=True)
-        out_path = f"{g_dir}/data.parquet"
-        pq.write_table(
-            pa.Table.from_pandas(feat_df, preserve_index=False),
-            out_path,
-            filesystem=g_fs,
-            compression="snappy",
+        out_path = write_parquet_partition_atomic(
+            g_fs, g_dir, pa.Table.from_pandas(feat_df, preserve_index=False), filename="data.parquet"
         )
         rows_written += int(len(feat_df))
         processed_dates.append(ev_date)

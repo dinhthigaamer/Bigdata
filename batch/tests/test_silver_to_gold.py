@@ -179,6 +179,52 @@ class SilverToGoldTests(unittest.TestCase):
             self.assertEqual(int(out_df.iloc[0]["min_bikes_available"]), 12)
             self.assertEqual(int(out_df.iloc[0]["max_bikes_available"]), 12)
 
+    def test_virtual_station_nullable_docks_and_low_battery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_local_cfg(tmp)
+            ts = datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc)
+            status_df = pd.DataFrame([{
+                "system_id": "veo-nyc",
+                "station_id": "veo-nyc:882a100d63fffff",
+                "operator": "veo",
+                "h3_cell": "882a100d63fffff",
+                "is_virtual": True,
+                "last_reported": ts,
+                "snapshot_ts": ts,
+                "event_date": "2026-12-23",
+                "num_bikes_available": 0,
+                "num_bikes_disabled": 0,
+                "num_docks_available": None,
+                "num_docks_disabled": 0,
+                "num_ebikes_available": 0,
+                "low_battery_count": 3,
+                "low_battery_ratio": 0.25,
+                "is_installed": True,
+            }])
+            s_dir = cfg.storage.local_root / cfg.storage.silver_bucket / "station_status" / "date=2026-12-23"
+            s_dir.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.Table.from_pandas(status_df, preserve_index=False), str(s_dir / "data.parquet"))
+
+            stats = run_silver_to_gold(cfg, target_date="2026-12-23", skip_profile=True)
+            self.assertEqual(stats["hourly_rows_written"], 1)
+            self.assertEqual(stats["profile_stations_written"], 0)
+            self.assertFalse(
+                (cfg.storage.local_root / cfg.storage.gold_bucket / "station_profile_24h" / "data.parquet").exists()
+            )
+
+            out_path = cfg.storage.local_root / cfg.storage.gold_bucket / "station_hourly" / "date=2026-12-23" / "data.parquet"
+            out_df = pq.read_table(str(out_path)).to_pandas()
+            self.assertEqual(len(out_df), 1)
+            row = out_df.iloc[0]
+            self.assertAlmostEqual(float(row["zero_dock_minutes"]), 0.0, places=4)
+            self.assertTrue(pd.isna(row["avg_docks_available"]))
+            self.assertTrue(pd.isna(row["occupancy_rate"]))
+            self.assertAlmostEqual(float(row["avg_low_battery_count"]), 3.0, places=4)
+            self.assertAlmostEqual(float(row["avg_low_battery_ratio"]), 0.25, places=4)
+            self.assertEqual(int(row["empty_cell_flag"]), 1)
+            self.assertEqual(row["operator"], "veo")
+            self.assertTrue(bool(row["is_virtual"]))
+
 
 if __name__ == "__main__":
     unittest.main()

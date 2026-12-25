@@ -11,6 +11,11 @@ CREATE TABLE IF NOT EXISTS bigdata.station_flow_batch
     max_bikes        UInt16,
     empty_minutes    UInt16 DEFAULT 0,
     full_minutes     UInt16 DEFAULT 0,
+    operator         LowCardinality(String) DEFAULT '',
+    h3_cell          Nullable(String),
+    is_virtual       UInt8 DEFAULT 0,
+    low_battery_count Float32 DEFAULT 0,
+    low_battery_ratio Float32 DEFAULT 0,
     computed_at      DateTime64(3, 'UTC') DEFAULT now64(3)
 )
 ENGINE = ReplacingMergeTree(computed_at)

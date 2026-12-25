@@ -253,12 +253,34 @@ def _make_synthetic_dataset(n_steps: int = 240, n_stations: int = 5) -> pd.DataF
     return pd.DataFrame(rows)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train & evaluate LightGBM forecaster (ML-05)")
     parser.add_argument("--input", type=Path, help="Path to forecast_features parquet/csv file")
     parser.add_argument("--output", type=Path, help="Optional path to save JSON comparison report")
     parser.add_argument("--synthetic", action="store_true", help="Run on synthetic 5-minute data")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--register",
+        action="store_true",
+        help="Register model via ml.registry (compare vs baseline & current models/latest).",
+    )
+    parser.add_argument(
+        "--store-dir",
+        type=Path,
+        default=None,
+        help="Local artifact store directory for --register (overrides S3).",
+    )
+    parser.add_argument(
+        "--write-ch",
+        action="store_true",
+        help="Write model evaluation metrics to ClickHouse bigdata.model_metrics.",
+    )
+    parser.add_argument(
+        "--run-id",
+        type=str,
+        default="",
+        help="Optional run identifier recorded in registry and ClickHouse.",
+    )
+    args = parser.parse_args(argv)
 
     if args.synthetic or args.input is None:
         df = _make_synthetic_dataset()
@@ -269,6 +291,54 @@ def main() -> None:
         df["feature_ts"] = pd.to_datetime(df["feature_ts"], utc=True)
 
     report = run_forecasting_experiment(df)
+
+    if args.register:
+        from ml.registry import (
+            LocalArtifactStore,
+            S3ArtifactStore,
+            load_model_bundle,
+            log_metrics_to_clickhouse,
+            register_model,
+            to_model_metrics_rows,
+        )
+
+        store = LocalArtifactStore(args.store_dir) if args.store_dir else S3ArtifactStore()
+        train_df, val_df, test_df = time_based_split(df)
+        forecaster = LightGBMForecaster(horizons=report["horizons_minutes"])
+        forecaster.fit(train_df, val_df=val_df)
+
+        champion_metrics = None
+        try:
+            champion_model, _champ_meta, _champ_schema = load_model_bundle(store, "models/latest")
+            champ_preds = champion_model.predict(test_df)
+            champion_metrics = evaluate_horizons(
+                test_df, champ_preds, horizons=report["horizons_minutes"]
+            )
+        except Exception:
+            champion_metrics = None
+
+        reg = register_model(
+            forecaster,
+            report["test_comparison"],
+            store,
+            run_id=args.run_id,
+            champion_metrics=champion_metrics,
+        )
+        report["registry"] = {
+            "version": reg.version,
+            "promoted_to_latest": reg.promoted_to_latest,
+            "beats_baseline": reg.metrics_payload["beats_baseline"],
+            "beats_champion": reg.metrics_payload["beats_champion"],
+            "local_weights_path": reg.local_weights_path,
+        }
+        if args.write_ch:
+            metric_rows = to_model_metrics_rows(
+                report["test_comparison"],
+                model_version=reg.version,
+                run_id=args.run_id,
+            )
+            log_metrics_to_clickhouse(metric_rows)
+
     formatted = json.dumps(report, indent=2)
     print(formatted)
     if args.output:

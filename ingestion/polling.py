@@ -27,10 +27,12 @@ Luồng tổng quát:
 import argparse
 import hashlib
 import logging
+import os
 import signal
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -41,12 +43,16 @@ from common.envelope import (StationInfoEnvelope, StationStatusEnvelope, Weather
 from common.schemas.station_info import normalize_information
 from common.schemas.station_status import normalize_status
 from common.schemas.free_bike_status import normalize_free_bike
+from common.virtual_station import MIN_GBFS_POLL_INTERVAL_S
 
 from common.schemas.weather import VARIABLES, parse_weather_response
-from concurrent.futures import ThreadPoolExecutor
-from ingestion.const import SYSTEMS
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from ingestion.const import SYSTEMS, get_enabled_systems
+from ingestion.monitoring import StationCoverageTracker, detect_gbfs_schema_drift
+from ingestion.replay import parse_record, parse_time, replay
 
 log = logging.getLogger("gbfs.polling")
+COVERAGE_TRACKER = StationCoverageTracker()
 
 # feed -> (class envelope, hàm chuẩn hóa)
 # Thêm feed mới (vd: free_bike_status) chỉ cần thêm một dòng vào đây.
@@ -84,13 +90,18 @@ WEATHER_PARAMS = {
 # Sau khi xử lý xong snapshot đầu tiên, task không được lên lịch lại.
 FETCH_ONCE_FEEDS = {"station_information"}
 
-MIN_INTERVAL = 5       # giây, không poll dày hơn mức này
-DEFAULT_TTL = 60       # dùng khi feed không báo ttl
+MIN_INTERVAL = 5       # giây, dùng cho backoff khi lỗi mạng/429
+MIN_GBFS_POLL_INTERVAL = int(os.getenv("MIN_GBFS_POLL_INTERVAL", str(MIN_GBFS_POLL_INTERVAL_S)))
+DEFAULT_TTL = 30       # dùng khi feed không báo ttl
+
+VEHICLE_TYPE_MAPS: dict[str, dict[str, str]] = {}
+_VEHICLE_TYPE_LOCK = threading.Lock()
 UNCHANGED_RETRY = 5    # snapshot chưa đổi -> hỏi lại sau ngần này giây
 MAX_BACKOFF = 300      # giây, trần của thời gian backoff khi lỗi
 HTTP_TIMEOUT = 10      # giây, timeout cho mỗi request HTTP
 # giây, feed không có trong gbfs.json -> đọc lại index sau ngần này
 MISSING_FEED_RECHECK = 3600
+COVERAGE_REPORT_INTERVAL = 60.0
 
 
 # ---------------------------------------------------------------- HTTP / GBFS
@@ -104,6 +115,23 @@ def get_json(session: requests.Session, url: str, params: Optional[dict] = None)
     return fetch_json(session, url, params)[0]
 
 
+class RateLimitError(requests.HTTPError):
+    """HTTP 429 Too Many Requests kèm giá trị Retry-After (giây) nếu server trả về."""
+
+    def __init__(self, message: str, retry_after: Optional[float] = None, response=None):
+        super().__init__(message, response=response)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value.strip()))
+    except ValueError:
+        return None
+
+
 def fetch_json(session: requests.Session, url: str, params: Optional[dict] = None) -> tuple[dict, dict]:
     """Như get_json nhưng trả thêm metadata của response: (body, meta).
 
@@ -112,6 +140,9 @@ def fetch_json(session: requests.Session, url: str, params: Optional[dict] = Non
     việc parse JSON.
     """
     r = session.get(url, params=params, timeout=HTTP_TIMEOUT)
+    if r.status_code == 429:
+        retry_after = _parse_retry_after(r.headers.get("Retry-After"))
+        raise RateLimitError(f"429 Too Many Requests for url: {r.url}", retry_after=retry_after, response=r)
     r.raise_for_status()
     meta = {
         "url": r.url,
@@ -257,6 +288,29 @@ class WeatherTask:
         return f"weather/{self.location['location_id']}"
 
 
+def discover_vehicle_types(
+    session: requests.Session,
+    system_id: str,
+    feeds: dict[str, str],
+) -> None:
+    """Tải feed vehicle_types (nếu có) để map vehicle_type_id -> form_factor."""
+    vt_url = feeds.get("vehicle_types")
+    if not vt_url:
+        return
+    try:
+        body = get_json(session, vt_url)
+        items = (body.get("data") or {}).get("vehicle_types") or []
+        vt_map = {
+            str(vt["vehicle_type_id"]): str(vt.get("form_factor") or "unknown")
+            for vt in items
+            if isinstance(vt, dict) and vt.get("vehicle_type_id") is not None
+        }
+        with _VEHICLE_TYPE_LOCK:
+            VEHICLE_TYPE_MAPS[system_id] = vt_map
+    except Exception as e:
+        log.warning("[%s] không tải được vehicle_types: %s", system_id, e)
+
+
 def discover(session: requests.Session, tasks: list, system: dict) -> None:
     """Đọc gbfs.json và gán URL feed cho mọi task của hệ thống đó.
 
@@ -265,6 +319,7 @@ def discover(session: requests.Session, tasks: list, system: dict) -> None:
     """
     index = get_json(session, system["url"])
     feeds = find_feeds(index)
+    discover_vehicle_types(session, system["system_id"], feeds)
     for t in tasks:
         if isinstance(t, FeedTask) and t.system is system:
             t.url = feeds.get(t.feed_name)
@@ -392,6 +447,14 @@ def run_weather_task(session, sink, task: WeatherTask) -> float:
 
         return WEATHER_INTERVAL
 
+    except RateLimitError as e:
+        task.failures += 1
+        backoff = e.retry_after if e.retry_after is not None else min(MAX_BACKOFF, MIN_INTERVAL * 2 ** task.failures)
+        backoff = max(MIN_INTERVAL, min(MAX_BACKOFF, backoff))
+        log.warning("[%s] bị giới hạn tốc độ 429 (Retry-After=%s), thử lại sau %ss",
+                    task.label, e.retry_after, backoff)
+        return backoff
+
     except (requests.RequestException, ValueError, KeyError) as e:
         task.failures += 1
         backoff = min(MAX_BACKOFF, MIN_INTERVAL * 2 ** task.failures)
@@ -429,6 +492,13 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
        discover lại (phòng trường hợp URL feed đã đổi).
     6. Lỗi khi lấy/đọc feed mà chưa có payload hợp lệ (vd: feed không tồn tại): chỉ backoff.
     """
+    system_id = task.system["system_id"]
+    if COVERAGE_TRACKER is not None:
+        COVERAGE_TRACKER.set_feed_type(
+            system_id,
+            "vehicle" if task.feed_name == "free_bike_status" else "station",
+        )
+
     try:
         if not task.url:
             discover(session, all_tasks, task.system)
@@ -443,11 +513,11 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
 
         feed, meta = fetch_json(session, task.url)
 
-        # ttl do feed tự báo; nếu thiếu/sai kiểu thì dùng DEFAULT_TTL
+        # ttl do feed tự báo; nếu thiếu/sai kiểu thì dùng DEFAULT_TTL, không nhỏ hơn MIN_GBFS_POLL_INTERVAL
         ttl = feed.get("ttl")
         interval = max(
-            MIN_INTERVAL,
-            ttl if isinstance(ttl, (int, float)) else DEFAULT_TTL
+            MIN_GBFS_POLL_INTERVAL,
+            ttl if isinstance(ttl, (int, float)) else DEFAULT_TTL,
         )
 
         # Bỏ qua snapshot trùng để không ghi dữ liệu lặp
@@ -457,7 +527,7 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
             log.debug("[%s] chưa có snapshot mới", task.label)
             return UNCHANGED_RETRY
 
-        system_id = task.system["system_id"]
+        fetched_at = datetime.now(timezone.utc)
 
         # Feed chỉ thu thập raw: lưu nguyên response, không chuẩn hóa, không DLQ
         if task.raw_only:
@@ -478,15 +548,29 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
         if task.collect_raw:
             capture_raw(sink, system_id, "gbfs", task.feed_name, feed, meta)
 
+        # Kiểm tra thay đổi schema GBFS trước khi chuẩn hóa
+        drift = detect_gbfs_schema_drift(task.feed_name, feed)
+        if drift["has_drift"]:
+            log.warning("[%s] phát hiện đổi schema GBFS (missing=%s, version=%s)",
+                        task.label, drift["missing_fields"], drift["version"])
+
         # Chuẩn hóa dữ liệu
         try:
+            if task.feed_name == "free_bike_status":
+                with _VEHICLE_TYPE_LOCK:
+                    vt_map = dict(VEHICLE_TYPE_MAPS.get(system_id, {}))
+                normalized = list(normalize(feed, system_id, vehicle_type_map=vt_map))
+            else:
+                normalized = list(normalize(feed, system_id))
             records = [
                 envelope_cls.build(feed, m)
-                for m in normalize(feed, system_id)
+                for m in normalized
             ]
 
         except (ValueError, KeyError) as e:
             task.failures += 1
+            if COVERAGE_TRACKER is not None:
+                COVERAGE_TRACKER.record_error(system_id, str(e))
 
             dlq = DlqEnvelope.build(
                 original_data=feed,
@@ -510,6 +594,29 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
 
         sink.send(envelope_cls.topic, system_id, records)
 
+        if COVERAGE_TRACKER is not None:
+            if task.feed_name == "station_information":
+                station_ids = [getattr(m, "station_id", None) for m in normalized]
+                COVERAGE_TRACKER.update_information(system_id, station_ids)
+            elif task.feed_name == "station_status":
+                station_ids = [getattr(m, "station_id", None) for m in normalized]
+                cov = COVERAGE_TRACKER.update_status(
+                    system_id,
+                    station_ids,
+                    last_updated=last_updated,
+                    fetched_at=fetched_at,
+                )
+                if cov.expected_stations:
+                    log.info("[%s] độ phủ trạm: %d/%d (%.2f%%)",
+                             task.label, len(cov.reported_stations), len(cov.expected_stations), cov.coverage_pct)
+            elif task.feed_name == "free_bike_status":
+                COVERAGE_TRACKER.update_vehicles(
+                    system_id,
+                    count=len(normalized),
+                    feed_last_updated=last_updated,
+                    fetched_at=fetched_at,
+                )
+
         task.last_updated = last_updated
         task.failures = 0
 
@@ -518,8 +625,20 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
 
         return next_interval_for(task, interval)
 
+    except RateLimitError as e:
+        task.failures += 1
+        if COVERAGE_TRACKER is not None:
+            COVERAGE_TRACKER.record_error(system_id, str(e), is_rate_limit=True)
+        backoff = e.retry_after if e.retry_after is not None else min(MAX_BACKOFF, MIN_INTERVAL * 2 ** task.failures)
+        backoff = max(MIN_INTERVAL, min(MAX_BACKOFF, backoff))
+        log.warning("[%s] bị giới hạn tốc độ 429 (Retry-After=%s), thử lại sau %ss",
+                    task.label, e.retry_after, backoff)
+        return backoff
+
     except requests.RequestException as e:
         task.failures += 1
+        if COVERAGE_TRACKER is not None:
+            COVERAGE_TRACKER.record_error(system_id, str(e), is_rate_limit=False)
         backoff = min(MAX_BACKOFF, MIN_INTERVAL * 2 ** task.failures)
 
         # Lỗi liên tiếp nhiều lần -> có thể URL đã đổi, buộc discover lại từ gbfs.json
@@ -534,6 +653,8 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
     except (ValueError, KeyError) as e:
         # Lỗi lấy hoặc đọc feed, chưa có payload hợp lệ để đưa vào DLQ
         task.failures += 1
+        if COVERAGE_TRACKER is not None:
+            COVERAGE_TRACKER.record_error(system_id, str(e), is_rate_limit=False)
         backoff = min(MAX_BACKOFF, MIN_INTERVAL * 2 ** task.failures)
 
         log.warning("[%s] lỗi (%s) lần %d, thử lại sau %ss",
@@ -541,10 +662,69 @@ def run_feed_task(session, sink, task: FeedTask, all_tasks: list) -> float:
 
         return backoff
 
-def run_from_replay():
-    from replay import replay
-    
-    replay()
+def replay_worker(sink, record: dict) -> None:
+    """Xử lý một bản ghi raw trong thread worker: parse thành envelope và đẩy ra sink."""
+    try:
+        envelopes = parse_record(record)
+        if not envelopes:
+            return
+        sink.send(envelopes[0].topic, envelopes[0].system_id, envelopes)
+        log.debug("[replay] đã gửi %d bản ghi (%s/%s)",
+                  len(envelopes), envelopes[0].topic, envelopes[0].system_id)
+    except Exception:
+        log.exception("[replay] lỗi khi xử lý bản ghi")
+
+
+def export_coverage_report(output_path: Optional[str]) -> None:
+    """Export source health and print a compact table when reporting is enabled."""
+    if not output_path:
+        return
+    try:
+        path = COVERAGE_TRACKER.export_report(output_path)
+        log.info("Đã xuất báo cáo độ phủ nguồn: %s\n%s", path, COVERAGE_TRACKER.format_table())
+    except (OSError, TypeError, ValueError) as e:
+        log.error("Không thể xuất báo cáo độ phủ nguồn %s: %s", output_path, e)
+
+
+def run_replay(executor: ThreadPoolExecutor, sink, args, stop: threading.Event,
+               max_pending: int = 32) -> None:
+    """Chế độ replay: đọc các file raw JSONL theo thứ tự thời gian và đẩy qua ThreadPoolExecutor."""
+    raw_dir = Path(args.raw_dir)
+    paths = sorted(
+        list(raw_dir.glob("raw.http_response.*.jsonl"))
+        + list(raw_dir.glob("*.open_meteo.nyc.jsonl"))
+    )
+    if not paths:
+        raise SystemExit(f"Không tìm thấy file JSONL trong {args.raw_dir}")
+
+    log.info("[replay] tìm thấy %d file JSONL trong %s", len(paths), raw_dir)
+
+    pending = set()
+    submitted = 0
+
+    for record in replay(
+        paths,
+        systems=set(args.system) if args.system else None,
+        start=args.start,
+        end=args.end,
+        speed=args.speed,
+        max_gap=args.max_gap,
+    ):
+        if stop.is_set():
+            break
+
+        pending.add(executor.submit(replay_worker, sink, record))
+        submitted += 1
+
+        if len(pending) >= max_pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()
+
+    for future in pending:
+        future.result()
+
+    log.info("[replay] hoàn tất, đã xử lý %d bản ghi raw", submitted)
     
 def main() -> None:
     """Điểm vào chương trình: đọc tham số, dựng task, chạy vòng lặp lập lịch.
@@ -565,13 +745,28 @@ def main() -> None:
     ap.add_argument("--raw-only", action="store_true",
                     help="chỉ lưu raw cho mọi feed GBFS, không chuẩn hóa (free_bike_status luôn là raw)")
     ap.add_argument("--sink", choices=["file", "kafka"], default="file")
-    ap.add_argument("--out-dir", default="out")
+    ap.add_argument("--out-dir", default="data/raw1")
     ap.add_argument("--kafka", default="localhost:9092",
                     help="bootstrap servers")
     ap.add_argument("--once", action="store_true",
                     help="poll mỗi task đúng 1 lần rồi thoát")
+    ap.add_argument("--coverage-report", default=None,
+                    help="xuất báo cáo JSON độ phủ/sức khỏe nguồn (và cập nhật mỗi 60 giây khi chạy liên tục)")
     ap.add_argument("-v", "--verbose", action="store_true")
-    ap.add_argument("-replay", action="store_true", help="chạy replay từ raw.http_response.*.jsonl")
+    ap.add_argument("--replay", action="store_true",
+                    help="chạy ở chế độ replay từ các file raw JSONL")
+    ap.add_argument("--raw-dir", default="data/raw1",
+                    help="thư mục chứa các file JSONL khi chạy --replay")
+    ap.add_argument("--system", action="append",
+                    help="lọc theo system_id khi chạy --replay (có thể khai báo nhiều lần)")
+    ap.add_argument("--start", type=parse_time,
+                    help="thời điểm bắt đầu replay (ISO-8601)")
+    ap.add_argument("--end", type=parse_time,
+                    help="thời điểm kết thúc replay (ISO-8601)")
+    ap.add_argument("--speed", type=float, default=0,
+                    help="tốc độ replay: 0 = nhanh nhất; 1 = thời gian thực; 10 = nhanh gấp 10 lần")
+    ap.add_argument("--max-gap", type=float, default=None,
+                    help="thời gian chờ tối đa giữa hai bản ghi khi replay (giây)")
     args = ap.parse_args()
 
     logging.basicConfig(
@@ -585,8 +780,8 @@ def main() -> None:
     session.headers["User-Agent"] = "gbfs-polling-prototype/0.1"
 
     tasks = []
-    for s in SYSTEMS:
-        for name in FEED_NAMES:
+    for s in get_enabled_systems():
+        for name in s.get("feeds", FEED_NAMES):
             raw_only = args.raw_only or name in RAW_ONLY_FEEDS
             tasks.append(FeedTask(system=s, feed_name=name,
                                   collect_raw=args.raw or raw_only,
@@ -613,12 +808,18 @@ def main() -> None:
 
                 for future in futures:
                     future.result()
+                export_coverage_report(args.coverage_report)
 
             else:
                 running = {}   # future -> task đang chạy, để không submit trùng cùng một task
+                next_coverage_report = time.monotonic()
 
                 while not stop.is_set():
                     now = time.monotonic()
+
+                    if args.coverage_report and now >= next_coverage_report:
+                        export_coverage_report(args.coverage_report)
+                        next_coverage_report = now + COVERAGE_REPORT_INTERVAL
 
                     # 1) Giao việc: task đến hạn và chưa có thread nào đang chạy nó
                     for task in tasks:
@@ -648,6 +849,7 @@ def main() -> None:
                     stop.wait(0.1)
 
     finally:
+        export_coverage_report(args.coverage_report)
         sink.close()
         log.info("Đã dừng.")
 

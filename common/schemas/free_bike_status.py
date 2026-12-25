@@ -4,14 +4,20 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from common.virtual_station import get_operator
+
 log = logging.getLogger(__name__)
 
 
 class FreeBikeStatus(BaseModel):
     system_id: str
+    operator: str = ""
     bike_id: str
+    vehicle_id: Optional[str] = None
+    vehicle_type: str = "unknown"
 
     snapshot_ts: datetime
+    feed_last_updated: Optional[datetime] = None
     last_reported: Optional[datetime] = None
 
     lat: Optional[float] = Field(default=None, ge=-90, le=90)
@@ -31,8 +37,23 @@ class FreeBikeStatus(BaseModel):
     source_version: str
     ingest_ts: datetime
 
+    @model_validator(mode="before")
+    @classmethod
+    def sync_vehicle_and_bike_id(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            copied = dict(data)
+            if copied.get("bike_id") is None and copied.get("vehicle_id") is not None:
+                copied["bike_id"] = str(copied["vehicle_id"])
+            if copied.get("vehicle_id") is None and copied.get("bike_id") is not None:
+                copied["vehicle_id"] = str(copied["bike_id"])
+            return copied
+        return data
+
     @model_validator(mode="after")
     def validate_location_or_station(self):
+        if self.vehicle_id is None:
+            self.vehicle_id = self.bike_id
+
         has_coordinates = self.lat is not None and self.lon is not None
         has_station = self.station_id is not None
 
@@ -51,6 +72,8 @@ class FreeBikeStatus(BaseModel):
 
 CORE = {
     "bike_id",
+    "vehicle_id",
+    "vehicle_type",
     "lat",
     "lon",
     "is_reserved",
@@ -61,6 +84,8 @@ CORE = {
     "station_id",
     "pricing_plan_id",
 }
+
+EXCLUDED_EXTRA_KEYS = {"rental_uris"}
 
 
 def to_dt(v):
@@ -77,22 +102,50 @@ def to_dt(v):
 def normalize_free_bike(
     feed: dict,
     system_id: str,
+    vehicle_type_map: Optional[dict[str, str]] = None,
 ) -> list[FreeBikeStatus]:
 
     ver = str(feed.get("version", "2.2"))
     now = datetime.now(timezone.utc)
-    snap = to_dt(feed.get("last_updated")) or now
+    feed_last_updated = to_dt(feed.get("last_updated"))
+    snap = feed_last_updated or now
+    operator = get_operator(system_id)
+
+    data = feed.get("data") or {}
+    items = (
+        data.get("bikes")
+        if data.get("bikes") is not None
+        else (data.get("vehicles") or [])
+    )
 
     out, skipped = [], 0
 
-    for b in feed["data"]["bikes"]:
+    for b in items:
         try:
+            vid = b.get("bike_id") or b.get("vehicle_id")
+            if vid is None or str(vid) == "":
+                raise KeyError("bike_id/vehicle_id")
+            vid_str = str(vid)
+
+            vtid = b.get("vehicle_type_id")
+            vtid_str = str(vtid) if vtid is not None else None
+            if vehicle_type_map and vtid_str is not None and vtid_str in vehicle_type_map:
+                vtype = str(vehicle_type_map[vtid_str])
+            elif b.get("vehicle_type"):
+                vtype = str(b["vehicle_type"])
+            else:
+                vtype = "unknown"
+
             out.append(FreeBikeStatus(
                 system_id=system_id,
-                bike_id=str(b["bike_id"]),
+                operator=operator,
+                bike_id=vid_str,
+                vehicle_id=vid_str,
+                vehicle_type=vtype,
 
                 snapshot_ts=snap,
-                last_reported=to_dt(b.get("last_reported")),
+                feed_last_updated=feed_last_updated,
+                last_reported=to_dt(b.get("last_reported")) or feed_last_updated,
 
                 lat=b.get("lat"),
                 lon=b.get("lon"),
@@ -100,13 +153,17 @@ def normalize_free_bike(
                 is_reserved=bool(b["is_reserved"]),
                 is_disabled=bool(b["is_disabled"]),
 
-                vehicle_type_id=b.get("vehicle_type_id"),
+                vehicle_type_id=vtid_str,
                 current_range_meters=b.get("current_range_meters"),
 
                 station_id=b.get("station_id"),
                 pricing_plan_id=b.get("pricing_plan_id"),
 
-                extra={k: v for k, v in b.items() if k not in CORE},
+                extra={
+                    k: v
+                    for k, v in b.items()
+                    if k not in CORE and k not in EXCLUDED_EXTRA_KEYS
+                },
 
                 source_version=ver,
                 ingest_ts=now,

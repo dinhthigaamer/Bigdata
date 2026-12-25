@@ -34,6 +34,8 @@ class AlertsConfig:
     consecutive_cycles: int = 3
     disconnected_seconds: int = 300
     low_battery_threshold: float = 20.0
+    virtual_min_typical_bikes: int = 10
+    low_battery_range_meters: float = 5000.0
     cooldown_seconds: int = 900
     log_path: str = "speed/logs/alerts_log.jsonl"
 
@@ -172,6 +174,12 @@ def load_config(path: Optional[Union[str, Path]] = None) -> SpeedConfig:
             consecutive_cycles=int(a_raw.get("consecutive_cycles", AlertsConfig.consecutive_cycles)),
             disconnected_seconds=int(a_raw.get("disconnected_seconds", AlertsConfig.disconnected_seconds)),
             low_battery_threshold=float(a_raw.get("low_battery_threshold", AlertsConfig.low_battery_threshold)),
+            virtual_min_typical_bikes=int(
+                a_raw.get("virtual_min_typical_bikes", AlertsConfig.virtual_min_typical_bikes)
+            ),
+            low_battery_range_meters=float(
+                a_raw.get("low_battery_range_meters", AlertsConfig.low_battery_range_meters)
+            ),
             cooldown_seconds=int(a_raw.get("cooldown_seconds", AlertsConfig.cooldown_seconds)),
             log_path=str(a_raw.get("log_path", AlertsConfig.log_path)),
         ),

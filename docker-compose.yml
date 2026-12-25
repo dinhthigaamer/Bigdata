@@ -111,12 +111,45 @@ services:
       - .:/app
     command: >
       bash -c "
+        python -m serving.libs.ch_writer.ch_writer serving/clickhouse/migrations &&
         python -m serving.libs.ch_writer.ch_writer serving/clickhouse/init &&
         python -m serving.boostrap.load_dim_station
       "
     networks:
       - kafka-docker_default
     restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Serving: thu chỉ số giám sát (Kafka offset/lag, chỉ số chu kỳ Speed) -> pipeline_metrics
+  # ---------------------------------------------------------------------------
+  serving-metrics:
+    build:
+      context: .
+      dockerfile: serving/Dockerfile
+    container_name: serving-metrics
+    working_dir: /app
+    depends_on:
+      kafka:
+        condition: service_healthy
+      serving-init:
+        condition: service_completed_successfully
+    environment:
+      PYTHONPATH: /app
+      CH_HOST: clickhouse
+      CH_PORT: 8123
+      CH_USER: ${CH_USER:-bigdata}
+      CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      SPARK_CHECKPOINT_DIR: /checkpoints
+      SPEED_METRICS_LOG: /app/speed/logs/metrics_log.jsonl
+      METRICS_INTERVAL_S: 15
+    volumes:
+      - .:/app:ro
+      - spark_checkpoints:/checkpoints:ro
+    command: [ "python", "-m", "serving.monitoring.metrics_exporter" ]
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
 
   # ---------------------------------------------------------------------------
   # Spark speed layer
@@ -161,6 +194,40 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
+  # Virtual Station Aggregator (H3 res 8: vehicle.status -> station.status/info)
+  # ---------------------------------------------------------------------------
+  virtual-station-aggregator:
+    build:
+      context: .
+      dockerfile: speed/Dockerfile
+    container_name: virtual-station-aggregator
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      PYTHONPATH: /app
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      VSA_QUIET_SECONDS: ${VSA_QUIET_SECONDS:-5.0}
+      VSA_MAX_WAIT_SECONDS: ${VSA_MAX_WAIT_SECONDS:-20.0}
+      VSA_MIN_COUNT_RATIO: ${VSA_MIN_COUNT_RATIO:-0.5}
+    command:
+      - python
+      - -m
+      - speed.jobs.virtual_station_aggregator
+      - --kafka
+      - ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      - --state
+      - /checkpoints/virtual_station_state.json
+    volumes:
+      - .:/app
+      - spark_checkpoints:/checkpoints
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
   # Grafana
   # ---------------------------------------------------------------------------
   grafana:
@@ -182,9 +249,12 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:?Thiếu TELEGRAM_CHAT_ID trong .env}
     ports:
       - "3000:3000"
+    # entrypoint.sh ghi sẵn TELEGRAM_CHAT_ID vào bản sao provisioning (chat ID dạng số làm Grafana 11 dừng)
+    entrypoint: [ "/bin/sh", "/etc/grafana/entrypoint.sh" ]
     volumes:
       - grafana_data:/var/lib/grafana
-      - ./serving/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./serving/grafana/entrypoint.sh:/etc/grafana/entrypoint.sh:ro
+      - ./serving/grafana/provisioning:/etc/grafana/provisioning-src:ro
       - ./serving/grafana/dashboards:/etc/grafana/dashboards
     networks:
       - kafka-docker_default
@@ -265,7 +335,7 @@ services:
       AIRFLOW__CORE__DAGS_FOLDER: /opt/workspace/batch/dags
       AIRFLOW__CORE__EXECUTOR: SequentialExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      _PIP_ADDITIONAL_REQUIREMENTS: "pandas pyarrow s3fs python-dotenv clickhouse-connect"
+      _PIP_ADDITIONAL_REQUIREMENTS: "pandas pyarrow s3fs python-dotenv clickhouse-connect lightgbm boto3"
       S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
@@ -286,6 +356,39 @@ services:
       - kafka-docker_default
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------------
+  # ML Inference (dự báo 5 phút/lần từ models/latest -> bigdata.forecast_rt)
+  # ---------------------------------------------------------------------------
+  ml-inference:
+    build:
+      context: .
+      dockerfile: ml/Dockerfile
+    container_name: ml-inference
+    working_dir: /app
+    depends_on:
+      serving-init:
+        condition: service_completed_successfully
+      seaweedfs:
+        condition: service_started
+    environment:
+      PYTHONPATH: /app
+      CH_HOST: clickhouse
+      CH_PORT: 8123
+      CH_DATABASE: bigdata
+      CH_USER: ${CH_USER:-bigdata}
+      CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-minioadmin123}
+    volumes:
+      - .:/app
+    command: ["python", "-m", "ml.inference", "--interval", "300"]
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
 networks:
   kafka-docker_default:
     name: ${DOCKER_NETWORK:-kafka-docker_default}
@@ -297,4 +400,6 @@ volumes:
   clickhouse_data:
   grafana_data:
   seaweedfs_data:
+    external: true
+    name: btl_bigdata_seaweedfs_data
   airflow_data:

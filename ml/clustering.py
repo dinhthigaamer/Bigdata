@@ -72,6 +72,7 @@ def build_station_features(df: pd.DataFrame) -> pd.DataFrame:
         avg_net_flow=("net_flow_5m", "mean"),
         peak_ratio=("_peak", "mean"),
     )
+    grouped["avg_occupancy"] = grouped["avg_occupancy"].fillna(0.0)
     grouped["std_occupancy"] = grouped["std_occupancy"].fillna(0.0)
     grouped["total_activity"] = grouped["avg_inflow"] + grouped["avg_outflow"]
 
@@ -274,23 +275,56 @@ def to_cluster_rows(
 
 def write_clusters_to_clickhouse(rows: Iterable[dict[str, object]]) -> int:
     """Write formatted cluster rows to ClickHouse `station_cluster_batch`."""
-    from serving.libs.ch_writer.ch_writer import CHWriter
+    from serving.libs.ch_writer.ch_writer import ClickHouseWriter
 
-    writer = CHWriter()
+    writer = ClickHouseWriter()
     return writer.write_clusters(rows)
 
 
-def main() -> None:
+def _make_synthetic_station_logs(n_stations_per_group: int = 3) -> pd.DataFrame:
+    """Generate deterministic synthetic station activity logs for smoke testing."""
+    rows: list[dict[str, object]] = []
+    groups = [
+        ("low", 5, 0.2, 0.2, [10, 14]),
+        ("mid", 10, 3.0, 3.0, [8, 17]),
+        ("high", 18, 10.0, 9.0, [8, 18]),
+    ]
+    for prefix, bikes, inflow, outflow, hours in groups:
+        for i in range(n_stations_per_group):
+            station_id = f"s_{prefix}_{i + 1}"
+            for h in hours:
+                rows.append(
+                    {
+                        "system_id": "citibike",
+                        "station_id": station_id,
+                        "bikes_available": bikes,
+                        "capacity": 20,
+                        "inflow_5m": inflow,
+                        "outflow_5m": outflow,
+                        "hour": h,
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run ML-04 K-Means station clustering.")
-    parser.add_argument("--input", required=True, help="Path to CSV or Parquet station data.")
+    parser.add_argument("--input", help="Path to CSV or Parquet station data.")
+    parser.add_argument("--synthetic", action="store_true", help="Run on synthetic station data.")
     parser.add_argument("--k", type=int, default=3, help="Number of clusters (default: 3).")
     parser.add_argument("--select-k", action="store_true", help="Evaluate k in [2..5] first.")
     parser.add_argument("--output-json", help="Optional path to save cluster rows JSON.")
     parser.add_argument("--write-ch", action="store_true", help="Write results to ClickHouse.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    in_path = Path(args.input)
-    df = pd.read_parquet(in_path) if in_path.suffix == ".parquet" else pd.read_csv(in_path)
+    if args.synthetic:
+        df = _make_synthetic_station_logs()
+    elif args.input:
+        in_path = Path(args.input)
+        df = pd.read_parquet(in_path) if in_path.suffix == ".parquet" else pd.read_csv(in_path)
+    else:
+        parser.error("Either --input or --synthetic is required.")
+        return
     station_df = build_station_features(df)
     X = station_df[CLUSTER_FEATURE_COLS].to_numpy(dtype=float)
 

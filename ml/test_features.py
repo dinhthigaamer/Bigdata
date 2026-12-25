@@ -165,3 +165,58 @@ def test_schema_alignment():
         + [c["name"] for c in schema["targets"]]
     )
     assert schema_cols == ALL_FEATURE_COLUMNS
+
+
+def test_virtual_station_nullable_capacity_and_parity():
+    """Virtual stations (is_virtual=True, nullable docks/capacity) keep capacity and occupancy_rate as NaN."""
+    status_df = pd.DataFrame([
+        {
+            "system_id": "lime_new_york",
+            "station_id": "h3_882a100d67fffff",
+            "last_reported": "2026-12-23T10:00:00Z",
+            "num_bikes_available": 5,
+            "num_docks_available": None,
+            "num_ebikes_available": 5,
+            "is_virtual": 1,
+        },
+        {
+            "system_id": "lyft_nyc",
+            "station_id": "st_dock_1",
+            "last_reported": "2026-12-23T10:00:00Z",
+            "num_bikes_available": 10,
+            "num_docks_available": 10,
+            "num_ebikes_available": 3,
+            "is_virtual": 0,
+        },
+    ])
+    info_df = pd.DataFrame([
+        {"system_id": "lime_new_york", "station_id": "h3_882a100d67fffff", "capacity": None},
+        {"system_id": "lyft_nyc", "station_id": "st_dock_1", "capacity": 20},
+    ])
+    weather_df = pd.DataFrame([
+        {
+            "location_id": "nyc",
+            "time": "2026-12-23T09:45:00Z",
+            "data_type": "observed",
+            "temperature_2m": 5.0,
+            "relative_humidity_2m": 70.0,
+            "precipitation": 0.0,
+            "wind_speed_10m": 10.0,
+            "weather_code": 3.0,
+        },
+    ])
+
+    check_cols = IDENTIFIER_COLUMNS + MODEL_FEATURE_COLUMNS
+    batch_df = build_features_batch(status_df, info_df, weather_df, target_date="2026-12-23", include_labels=False)
+    gold_df = build_forecast_features_for_date(status_df, info_df, weather_df, target_date="2026-12-23")
+    online_df = build_features_at(status_df, info_df, weather_df, t="2026-12-23T10:02:00Z", include_labels=False)
+
+    pd.testing.assert_frame_equal(batch_df[check_cols], gold_df[check_cols])
+    pd.testing.assert_frame_equal(online_df[check_cols], batch_df[check_cols])
+
+    virt = online_df[online_df["station_id"] == "h3_882a100d67fffff"].iloc[0]
+    dock = online_df[online_df["station_id"] == "st_dock_1"].iloc[0]
+    assert pd.isna(virt["capacity"])
+    assert pd.isna(virt["occupancy_rate"])
+    assert dock["capacity"] == pytest.approx(20.0)
+    assert dock["occupancy_rate"] == pytest.approx(0.5)
