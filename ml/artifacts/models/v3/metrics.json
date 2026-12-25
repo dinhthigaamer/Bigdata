@@ -1,0 +1,64 @@
+{
+  "model_name": "lightgbm_forecaster",
+  "model_version": "v3",
+  "run_id": "seaweedfs_gold_l1_20261225",
+  "evaluated_at": "2026-12-25T10:03:51.234084+00:00",
+  "beats_baseline": false,
+  "beats_champion": true,
+  "comparison": {
+    "15m": {
+      "baseline_mae": 0.11695157910705313,
+      "model_mae": 0.16403923490337177,
+      "mae_improvement_pct": -40.26252245231879,
+      "baseline_rmse": 0.6408251340960376,
+      "model_rmse": 1.0244613238276057,
+      "rmse_improvement_pct": -59.86597112373471
+    },
+    "30m": {
+      "baseline_mae": 0.1676701736595259,
+      "model_mae": 0.2113785096100726,
+      "mae_improvement_pct": -26.06804477897281,
+      "baseline_rmse": 0.7806606927259524,
+      "model_rmse": 1.0757429778897418,
+      "rmse_improvement_pct": -37.7990448236103
+    },
+    "60m": {
+      "baseline_mae": 0.2513433870688161,
+      "model_mae": 0.30300396451786954,
+      "mae_improvement_pct": -20.553784227833745,
+      "baseline_rmse": 0.9669718004068268,
+      "model_rmse": 1.233793457994515,
+      "rmse_improvement_pct": -27.593530387900678
+    },
+    "overall": {
+      "baseline_mae": 0.17865504661179835,
+      "model_mae": 0.2261405696771046,
+      "mae_improvement_pct": -26.579446797541696,
+      "baseline_rmse": 0.7961525424096058,
+      "model_rmse": 1.1113325865706207,
+      "rmse_improvement_pct": -39.587896461035314
+    }
+  },
+  "champion_metrics": {
+    "15m": {
+      "mae": 0.23441684832944143,
+      "rmse": 0.7590639165091648,
+      "n_samples": 105471
+    },
+    "30m": {
+      "mae": 0.45494838107219104,
+      "rmse": 1.0030169697894111,
+      "n_samples": 94668
+    },
+    "60m": {
+      "mae": 0.903065322283039,
+      "rmse": 1.6290621553485851,
+      "n_samples": 73074
+    },
+    "overall": {
+      "mae": 0.5308101838948905,
+      "rmse": 1.1303810138823869,
+      "n_samples": 273213
+    }
+  }
+}
