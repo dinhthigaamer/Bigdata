@@ -1,7 +1,9 @@
 """ML-08: DAG Airflow huấn luyện lại mô hình hằng đêm và đánh giá độ chính xác dự báo."""
+import json
 import logging
 import os
 import sys
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -9,9 +11,32 @@ for candidate in (Path(__file__).resolve().parents[2], Path("/opt/workspace")):
     if (candidate / "batch").is_dir() and str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
-from batch.dags.daily_batch_dag import notify_task_failure
-
 log = logging.getLogger("gbfs.ml.airflow")
+
+
+def notify_task_failure(context: dict) -> None:
+    """Callback ghi log lỗi và gửi cảnh báo Telegram nếu có `TELEGRAM_BOT_TOKEN`."""
+    ti = context.get("task_instance")
+    dag_id = getattr(ti, "dag_id", context.get("dag_id", "gbfs_nightly_ml_retrain"))
+    task_id = getattr(ti, "task_id", context.get("task_id", "unknown"))
+    ds = context.get("ds", "unknown")
+    exc = context.get("exception", "")
+    msg = f"[GBFS ML FAIL] dag={dag_id} task={task_id} date={ds} error={exc}"
+    log.error(msg)
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if token and chat_id:
+        try:
+            payload = json.dumps({"chat_id": chat_id, "text": msg}).encode("utf-8")
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as send_err:
+            log.warning("Gửi cảnh báo Telegram thất bại: %s", send_err)
 
 WORKSPACE_DIR = os.getenv("GBFS_WORKSPACE_DIR", "/opt/workspace")
 
@@ -76,10 +101,16 @@ try:
             task_id="recluster_stations",
             bash_command=(
                 f"cd {WORKSPACE_DIR} && "
+                "CLUSTER_FLAGS=\"--model-output ml/artifacts/cluster_model.pkl\" && "
+                "if [ \"${ML_WRITE_CH:-0}\" = \"1\" ]; then "
+                "CLUSTER_FLAGS=\"$CLUSTER_FLAGS --write-ch\"; "
+                "fi && "
                 "if [ -n \"${ML_FEATURES_PATH:-}\" ]; then "
-                "python -m ml.clustering --input \"$ML_FEATURES_PATH\"; "
+                "python -m ml.clustering --input \"$ML_FEATURES_PATH\" $CLUSTER_FLAGS; "
+                "elif [ \"${ML_WRITE_CH:-0}\" = \"1\" ]; then "
+                "python -m ml.clustering --from-ch --lookback-days \"${ML_CLUSTER_LOOKBACK_DAYS:-7}\" $CLUSTER_FLAGS; "
                 "else "
-                "python -m ml.clustering --synthetic; "
+                "python -m ml.clustering --synthetic $CLUSTER_FLAGS; "
                 "fi"
             ),
         )

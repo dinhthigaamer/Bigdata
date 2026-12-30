@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pickle
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -282,6 +283,68 @@ def write_clusters_to_clickhouse(rows: Iterable[dict[str, object]]) -> int:
     return writer.write_clusters(rows)
 
 
+def load_station_logs_from_clickhouse(
+    client: object | None = None,
+    database: str | None = None,
+    lookback_days: int = 7,
+) -> pd.DataFrame:
+    """Load real station activity logs from ClickHouse (`station_flow_rt`, fallback `station_flow_batch`)."""
+    db = database or os.getenv("CH_DATABASE") or os.getenv("CH_DB") or "bigdata"
+    if client is None:
+        import clickhouse_connect
+
+        client = clickhouse_connect.get_client(
+            host=os.getenv("CH_HOST", "localhost"),
+            port=int(os.getenv("CH_PORT", "8123")),
+            username=os.getenv("CH_USER", "bigdata"),
+            password=os.getenv("CH_PASSWORD", "bigdata123"),
+            database=db,
+        )
+
+    since = datetime.now(timezone.utc) - timedelta(days=max(1, int(lookback_days)))
+
+    rt_sql = f"""
+    SELECT
+        f.system_id AS system_id,
+        f.station_id AS station_id,
+        f.avg_bikes AS bikes_available,
+        d.capacity AS capacity,
+        f.bikes_in AS inflow_5m,
+        f.bikes_out AS outflow_5m,
+        f.net_flow AS net_flow_5m,
+        toHour(f.window_start) AS hour
+    FROM {db}.station_flow_rt AS f FINAL
+    LEFT JOIN (
+        SELECT system_id, station_id, capacity
+        FROM {db}.dim_station FINAL
+    ) AS d USING (system_id, station_id)
+    WHERE f.window_start >= {{since:DateTime64(3, 'UTC')}}
+    """
+    res = client.query(rt_sql, parameters={"since": since})
+    if res.result_rows:
+        return pd.DataFrame(res.result_rows, columns=res.column_names)
+
+    batch_sql = f"""
+    SELECT
+        f.system_id AS system_id,
+        f.station_id AS station_id,
+        f.avg_bikes AS bikes_available,
+        d.capacity AS capacity,
+        f.bikes_in AS inflow_5m,
+        f.bikes_out AS outflow_5m,
+        f.net_flow AS net_flow_5m,
+        toHour(f.hour_ts) AS hour
+    FROM {db}.station_flow_batch AS f FINAL
+    LEFT JOIN (
+        SELECT system_id, station_id, capacity
+        FROM {db}.dim_station FINAL
+    ) AS d USING (system_id, station_id)
+    WHERE f.hour_ts >= {{since:DateTime('UTC')}}
+    """
+    res = client.query(batch_sql, parameters={"since": since})
+    return pd.DataFrame(res.result_rows, columns=res.column_names)
+
+
 def _make_synthetic_station_logs(n_stations_per_group: int = 3) -> pd.DataFrame:
     """Generate deterministic synthetic station activity logs for smoke testing."""
     rows: list[dict[str, object]] = []
@@ -311,6 +374,13 @@ def _make_synthetic_station_logs(n_stations_per_group: int = 3) -> pd.DataFrame:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run ML-04 K-Means station clustering.")
     parser.add_argument("--input", help="Path to CSV or Parquet station data.")
+    parser.add_argument("--from-ch", action="store_true", help="Load real station logs from ClickHouse.")
+    parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=7,
+        help="Lookback window in days when using --from-ch (default: 7).",
+    )
     parser.add_argument("--synthetic", action="store_true", help="Run on synthetic station data.")
     parser.add_argument("--k", type=int, default=3, help="Number of clusters (default: 3).")
     parser.add_argument("--select-k", action="store_true", help="Evaluate k in [2..5] first.")
@@ -321,11 +391,16 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if args.synthetic:
         df = _make_synthetic_station_logs()
+    elif args.from_ch:
+        df = load_station_logs_from_clickhouse(lookback_days=args.lookback_days)
+        if df.empty:
+            print("No station flow rows found in ClickHouse; skipping clustering update.")
+            return
     elif args.input:
         in_path = Path(args.input)
         df = pd.read_parquet(in_path) if in_path.suffix == ".parquet" else pd.read_csv(in_path)
     else:
-        parser.error("Either --input or --synthetic is required.")
+        parser.error("One of --input, --from-ch, or --synthetic is required.")
         return
     station_df = build_station_features(df)
     X = station_df[CLUSTER_FEATURE_COLS].to_numpy(dtype=float)
@@ -348,7 +423,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             "feature_cols": CLUSTER_FEATURE_COLS,
             "n_clusters": args.k,
         }
-        model_path.write_bytes(pickle.dumps(bundle))
+        tmp_path = model_path.with_name(f".{model_path.name}.{os.getpid()}.tmp")
+        tmp_path.write_bytes(pickle.dumps(bundle))
+        tmp_path.chmod(0o666)
+        tmp_path.replace(model_path)
         print(f"Saved clustering model bundle to {model_path}")
     if args.output_json:
         Path(args.output_json).write_text(

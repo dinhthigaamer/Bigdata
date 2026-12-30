@@ -323,7 +323,9 @@ services:
     restart: unless-stopped
 
   airflow:
-    image: apache/airflow:2.9.2-python3.11
+    build:
+      context: .
+      dockerfile: batch/Dockerfile.airflow
     container_name: gbfs-airflow
     hostname: airflow
     depends_on:
@@ -335,7 +337,6 @@ services:
       AIRFLOW__CORE__DAGS_FOLDER: /opt/workspace/batch/dags
       AIRFLOW__CORE__EXECUTOR: SequentialExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      _PIP_ADDITIONAL_REQUIREMENTS: "pandas pyarrow s3fs python-dotenv clickhouse-connect lightgbm boto3"
       S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
       S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
@@ -343,8 +344,10 @@ services:
       CH_HOST: ${CH_HOST:-clickhouse}
       CH_PORT: ${CH_PORT:-8123}
       CH_DB: ${CH_DB:-bigdata}
+      CH_DATABASE: ${CH_DB:-bigdata}
       CH_USER: ${CH_USER:-bigdata}
       CH_PASSWORD: ${CH_PASSWORD:-bigdata123}
+      ML_WRITE_CH: ${ML_WRITE_CH:-1}
       # KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
       # TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       # TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
@@ -352,6 +355,46 @@ services:
     volumes:
       - ./:/opt/workspace
       - airflow_data:/opt/airflow
+    networks:
+      - kafka-docker_default
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Batch Bronze Writer (Kafka -> Bronze Parquet trên SeaweedFS)
+  # ---------------------------------------------------------------------------
+  kafka-to-bronze:
+    build:
+      context: .
+      dockerfile: batch/Dockerfile.bronze
+    container_name: kafka-to-bronze
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      seaweedfs:
+        condition: service_started
+    environment:
+      PYTHONPATH: /app
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3a}
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://seaweedfs:8333}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin123}
+      BRONZE_BATCH_SIZE: ${BRONZE_BATCH_SIZE:-25000}
+      BRONZE_TRIGGER_SEC: ${BRONZE_TRIGGER_SEC:-60}
+      BATCH_CONSUMER_GROUP: ${BATCH_CONSUMER_GROUP:-gbfs-batch-bronze-writer}
+      BATCH_STARTING_OFFSETS: ${BATCH_STARTING_OFFSETS:-earliest}
+    command:
+      - python
+      - -m
+      - batch.kafka_to_bronze
+      - --kafka
+      - ${KAFKA_BOOTSTRAP_SERVERS:-kafka:29092}
+      - --flush-interval
+      - ${BRONZE_TRIGGER_SEC:-60}
+    volumes:
+      - .:/app
     networks:
       - kafka-docker_default
     restart: unless-stopped

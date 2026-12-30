@@ -1,0 +1,18 @@
+FROM apache/airflow:2.9.2-python3.11
+
+USER root
+
+# LightGBM requires libgomp1 (OpenMP runtime)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+USER airflow
+
+# Install only the missing ML/Serving packages, keeping Airflow's pinned
+# boto3/botocore/aiobotocore/pandas/pyarrow/numpy to avoid pip backtracking.
+RUN pip install --no-cache-dir \
+    "s3fs==2024.5.0" \
+    "clickhouse-connect>=0.7" \
+    "lightgbm>=4.0" \
+    "scikit-learn>=1.3"

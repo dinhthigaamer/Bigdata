@@ -13,6 +13,7 @@ from ml.clustering import (
     DEFAULT_CLUSTER_NAMES_3,
     KMeansClusterer,
     build_station_features,
+    load_station_logs_from_clickhouse,
     main as clustering_main,
     name_clusters,
     select_k,
@@ -159,3 +160,44 @@ def test_build_station_features_handles_virtual_station_nan_occupancy() -> None:
     virt = station_df[station_df["station_id"] == "h3_882a100d67fffff"].iloc[0]
     assert virt["avg_occupancy"] == 0.0
     assert virt["std_occupancy"] == 0.0
+
+
+def test_load_station_logs_from_clickhouse_falls_back_to_batch() -> None:
+    cols = [
+        "system_id",
+        "station_id",
+        "bikes_available",
+        "capacity",
+        "inflow_5m",
+        "outflow_5m",
+        "net_flow_5m",
+        "hour",
+    ]
+
+    class _FakeResult:
+        def __init__(self, rows: list[tuple]) -> None:
+            self.result_rows = rows
+            self.column_names = cols
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def query(self, sql: str, parameters: dict | None = None) -> _FakeResult:
+            self.queries.append(sql)
+            if "station_flow_rt" in sql:
+                return _FakeResult([])
+            return _FakeResult([("lyft_nyc", "st_1", 10.0, 20, 3, 2, 1, 8)])
+
+    client = _FakeClient()
+    df = load_station_logs_from_clickhouse(client=client, database="bigdata", lookback_days=7)
+
+    assert len(client.queries) == 2
+    assert "station_flow_rt" in client.queries[0]
+    assert "station_flow_batch" in client.queries[1]
+    assert len(df) == 1
+    assert df.iloc[0]["station_id"] == "st_1"
+    features = build_station_features(df)
+    assert np.isclose(features.iloc[0]["avg_occupancy"], 0.5)
+    assert np.isclose(features.iloc[0]["total_activity"], 5.0)
+    assert np.isclose(features.iloc[0]["peak_ratio"], 1.0)

@@ -1,0 +1,17 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1
+
+RUN pip install --no-cache-dir \
+    "pyarrow>=16.0.0" \
+    "pandas>=2.2.0" \
+    "python-dotenv>=1.0.0" \
+    "confluent-kafka>=2.5.0" \
+    "pydantic>=2.0.0"
+
+COPY common /app/common
+COPY batch /app/batch
+
+CMD ["python", "-m", "batch.kafka_to_bronze"]
