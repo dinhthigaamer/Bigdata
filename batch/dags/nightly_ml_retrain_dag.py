@@ -73,7 +73,8 @@ try:
                 "python -m ml.forecast_accuracy --forecasts \"$ML_FORECASTS_PATH\" "
                 "--actuals \"$ML_ACTUALS_PATH\" --output \"/tmp/forecast_accuracy_{{ ds }}.json\"; "
                 "else "
-                "python -m ml.forecast_accuracy --synthetic --output \"/tmp/forecast_accuracy_{{ ds }}.json\"; "
+                "python -m ml.forecast_accuracy --from-ch --lookback-days \"${ML_LOOKBACK_DAYS:-7}\" "
+                "--output \"/tmp/forecast_accuracy_{{ ds }}.json\"; "
                 "fi"
             ),
         )
@@ -92,7 +93,7 @@ try:
                 "if [ -n \"${ML_FEATURES_PATH:-}\" ]; then "
                 "python -m ml.forecasting --input \"$ML_FEATURES_PATH\" $REGISTER_FLAGS; "
                 "else "
-                "python -m ml.forecasting --synthetic $REGISTER_FLAGS; "
+                "python -m ml.forecasting --from-ch --lookback-days \"${ML_LOOKBACK_DAYS:-7}\" $REGISTER_FLAGS; "
                 "fi"
             ),
         )
@@ -107,10 +108,8 @@ try:
                 "fi && "
                 "if [ -n \"${ML_FEATURES_PATH:-}\" ]; then "
                 "python -m ml.clustering --input \"$ML_FEATURES_PATH\" $CLUSTER_FLAGS; "
-                "elif [ \"${ML_WRITE_CH:-0}\" = \"1\" ]; then "
-                "python -m ml.clustering --from-ch --lookback-days \"${ML_CLUSTER_LOOKBACK_DAYS:-7}\" $CLUSTER_FLAGS; "
                 "else "
-                "python -m ml.clustering --synthetic $CLUSTER_FLAGS; "
+                "python -m ml.clustering --from-ch --lookback-days \"${ML_CLUSTER_LOOKBACK_DAYS:-7}\" $CLUSTER_FLAGS; "
                 "fi"
             ),
         )

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -207,6 +209,75 @@ def run_forecasting_experiment(
     }
 
 
+def load_features_from_clickhouse(
+    client: object | None = None,
+    database: str | None = None,
+    lookback_days: int = 7,
+) -> pd.DataFrame:
+    """Load station status, dim_station, and weather from ClickHouse and build training features."""
+    from ml.features import build_features_batch
+
+    db = database or os.getenv("CH_DATABASE") or os.getenv("CH_DB") or "bigdata"
+    if client is None:
+        import clickhouse_connect
+
+        client = clickhouse_connect.get_client(
+            host=os.getenv("CH_HOST", "localhost"),
+            port=int(os.getenv("CH_PORT", "8123")),
+            username=os.getenv("CH_USER", "bigdata"),
+            password=os.getenv("CH_PASSWORD", "bigdata123"),
+            database=db,
+        )
+
+    since = datetime.now(timezone.utc) - timedelta(days=max(1, int(lookback_days)))
+    weather_since = since - timedelta(hours=6)
+
+    status_sql = f"""
+    SELECT
+        system_id,
+        station_id,
+        coalesce(last_reported, event_ts) AS last_reported,
+        num_bikes_available,
+        num_docks_available,
+        num_ebikes_available,
+        num_bikes_disabled,
+        num_docks_disabled,
+        is_virtual
+    FROM {db}.station_status_rt FINAL
+    WHERE event_ts >= {{since:DateTime64(3, 'UTC')}}
+    """
+    st_res = client.query(status_sql, parameters={"since": since})
+    status_df = pd.DataFrame(st_res.result_rows, columns=st_res.column_names)
+    if status_df.empty:
+        return pd.DataFrame()
+
+    info_sql = f"""
+    SELECT system_id, station_id, capacity, updated_at
+    FROM {db}.dim_station FINAL
+    """
+    info_res = client.query(info_sql)
+    info_df = pd.DataFrame(info_res.result_rows, columns=info_res.column_names)
+
+    weather_sql = f"""
+    SELECT
+        location_id,
+        time,
+        data_type,
+        fetch_time,
+        temperature_2m,
+        relative_humidity_2m,
+        precipitation,
+        wind_speed_10m,
+        weather_code
+    FROM {db}.weather_latest FINAL
+    WHERE time >= {{since:DateTime('UTC')}}
+    """
+    w_res = client.query(weather_sql, parameters={"since": weather_since})
+    weather_df = pd.DataFrame(w_res.result_rows, columns=w_res.column_names)
+
+    return build_features_batch(status_df, info_df, weather_df, include_labels=True)
+
+
 def _make_synthetic_dataset(n_steps: int = 240, n_stations: int = 5) -> pd.DataFrame:
     """Generate synthetic 5-minute feature data with temporal patterns for smoke testing."""
     rng = np.random.default_rng(42)
@@ -256,6 +327,13 @@ def _make_synthetic_dataset(n_steps: int = 240, n_stations: int = 5) -> pd.DataF
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train & evaluate LightGBM forecaster (ML-05)")
     parser.add_argument("--input", type=Path, help="Path to forecast_features parquet/csv file")
+    parser.add_argument("--from-ch", action="store_true", help="Load raw history from ClickHouse and build features")
+    parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=7,
+        help="Lookback window in days when using --from-ch (default: 7).",
+    )
     parser.add_argument("--output", type=Path, help="Optional path to save JSON comparison report")
     parser.add_argument("--synthetic", action="store_true", help="Run on synthetic 5-minute data")
     parser.add_argument(
@@ -282,8 +360,34 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    if args.synthetic or args.input is None:
+    if args.synthetic:
         df = _make_synthetic_dataset()
+    elif args.from_ch:
+        df = load_features_from_clickhouse(lookback_days=args.lookback_days)
+        if df.empty:
+            print("No station status rows found in ClickHouse; skipping model retraining.")
+            return
+        train_df, val_df, test_df = time_based_split(df)
+        missing_horizons = [
+            h
+            for h in DEFAULT_HORIZONS
+            if f"label_bikes_{h}m" not in train_df.columns
+            or not train_df[f"label_bikes_{h}m"].notna().any()
+            or not val_df[f"label_bikes_{h}m"].notna().any()
+            or not test_df[f"label_bikes_{h}m"].notna().any()
+        ]
+        if missing_horizons:
+            print(
+                f"ClickHouse features loaded ({len(df)} rows across "
+                f"{df['feature_ts'].nunique()} 5m buckets), but insufficient labeled "
+                f"history for horizons {missing_horizons} "
+                f"(train={len(train_df)}, val={len(val_df)}, test={len(test_df)}); "
+                f"skipping retraining (NOT falling back to synthetic)."
+            )
+            return
+    elif args.input is None:
+        parser.error("One of --input, --from-ch, or --synthetic is required.")
+        return
     elif args.input.suffix == ".parquet":
         df = pd.read_parquet(args.input)
     else:

@@ -7,6 +7,8 @@ the model beats the baseline; and formats/writes evaluation rows to
 """
 from __future__ import annotations
 
+import copy
+import io
 import json
 import os
 import pickle
@@ -20,6 +22,25 @@ from ml.forecasting import DEFAULT_SCHEMA_PATH, LightGBMForecaster
 
 DEFAULT_LOCAL_WEIGHTS_PATH = Path(__file__).resolve().parent / "artifacts" / "model.pkl"
 _VERSION_RE = re.compile(r"^v(\d+)$")
+
+
+class _ForecasterUnpickler(pickle.Unpickler):
+    """Maps legacy `__main__.LightGBMForecaster` pickles to `ml.forecasting.LightGBMForecaster`."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "__main__" and name == "LightGBMForecaster":
+            return LightGBMForecaster
+        return super().find_class(module, name)
+
+
+def _normalize_forecaster_for_pickle(forecaster: LightGBMForecaster) -> LightGBMForecaster:
+    """Ensure models trained via `python -m ml.forecasting` pickle under `ml.forecasting`."""
+    cls = forecaster.__class__
+    if cls.__module__ == "__main__" and cls.__name__ == "LightGBMForecaster":
+        normalized = copy.copy(forecaster)
+        normalized.__class__ = LightGBMForecaster
+        return normalized
+    return forecaster
 
 
 class ArtifactStore(Protocol):
@@ -229,7 +250,7 @@ def register_model(
             dict(champion_metrics) if isinstance(champion_metrics, Mapping) else list(champion_metrics)
         )
 
-    model_bytes = pickle.dumps(forecaster)
+    model_bytes = pickle.dumps(_normalize_forecaster_for_pickle(forecaster))
     metrics_bytes = json.dumps(metrics_payload, indent=2).encode("utf-8")
     schema_bytes = Path(schema_path).read_bytes()
 
@@ -270,7 +291,7 @@ def load_model_bundle(
 ) -> tuple[LightGBMForecaster, dict[str, Any], dict[str, Any]]:
     """Load `(forecaster, metrics, feature_schema)` from an artifact store prefix."""
     clean = prefix.strip("/")
-    forecaster = pickle.loads(store.get_bytes(f"{clean}/model.pkl"))
+    forecaster = _ForecasterUnpickler(io.BytesIO(store.get_bytes(f"{clean}/model.pkl"))).load()
     metrics = json.loads(store.get_bytes(f"{clean}/metrics.json").decode("utf-8"))
     schema = json.loads(store.get_bytes(f"{clean}/feature_schema.json").decode("utf-8"))
     return forecaster, metrics, schema

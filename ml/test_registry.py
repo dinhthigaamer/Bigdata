@@ -226,3 +226,23 @@ def test_champion_comparison_controls_promotion(tmp_path: Path) -> None:
     assert reg3.promoted_to_latest is True
     latest_ptr = json.loads((tmp_path / "models/latest/latest.json").read_text())
     assert latest_ptr["version"] == "v3"
+
+
+def test_load_model_bundle_handles_main_module_pickle(tmp_path: Path) -> None:
+    import pickle
+
+    df = _make_synthetic_dataset(n_steps=120)
+    forecaster = LightGBMForecaster().fit(df)
+    store = LocalArtifactStore(tmp_path)
+
+    raw = pickle.dumps(forecaster, protocol=2).replace(b"cml.forecasting\n", b"c__main__\n", 1)
+    store.put_bytes("models/latest/model.pkl", raw)
+    store.put_bytes("models/latest/metrics.json", json.dumps({"model_version": "v4"}).encode("utf-8"))
+    store.put_bytes("models/latest/feature_schema.json", json.dumps({"features": []}).encode("utf-8"))
+
+    loaded, metrics, schema = load_model_bundle(store, prefix="models/latest")
+    assert isinstance(loaded, LightGBMForecaster)
+    assert metrics["model_version"] == "v4"
+    assert schema == {"features": []}
+    preds = loaded.predict(df.tail(5))
+    assert len(preds["label_bikes_15m"]) == 5

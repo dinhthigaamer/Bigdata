@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -193,6 +194,58 @@ def format_clickhouse_rows(accuracy_df: pd.DataFrame) -> list[dict[str, Any]]:
     return accuracy_df.to_dict(orient="records")
 
 
+def load_forecasts_and_actuals_from_clickhouse(
+    client: object | None = None,
+    database: str | None = None,
+    lookback_days: int = 7,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Đọc dữ liệu dự báo (`forecast_rt`) và thực tế (`station_status_rt`) từ ClickHouse."""
+    db = database or os.getenv("CH_DATABASE") or os.getenv("CH_DB") or "bigdata"
+    if client is None:
+        import clickhouse_connect
+
+        client = clickhouse_connect.get_client(
+            host=os.getenv("CH_HOST", "localhost"),
+            port=int(os.getenv("CH_PORT", "8123")),
+            username=os.getenv("CH_USER", "bigdata"),
+            password=os.getenv("CH_PASSWORD", "bigdata123"),
+            database=db,
+        )
+
+    now_utc = datetime.now(timezone.utc)
+    since = now_utc - timedelta(days=max(1, int(lookback_days)))
+    actuals_since = since - timedelta(hours=1)
+
+    forecasts_sql = f"""
+    SELECT
+        system_id,
+        station_id,
+        if(model_version != '', model_version, model_name) AS model_version,
+        target_ts,
+        horizon_min AS horizon_minutes,
+        pred_bikes AS predicted_bikes
+    FROM {db}.forecast_rt FINAL
+    WHERE target_ts >= {{since:DateTime64(3, 'UTC')}}
+      AND target_ts <= {{now_utc:DateTime64(3, 'UTC')}}
+    """
+    f_res = client.query(forecasts_sql, parameters={"since": since, "now_utc": now_utc})
+    forecasts_df = pd.DataFrame(f_res.result_rows, columns=f_res.column_names)
+
+    actuals_sql = f"""
+    SELECT
+        system_id,
+        station_id,
+        event_ts AS actual_ts,
+        num_bikes_available AS bikes_available
+    FROM {db}.station_status_rt FINAL
+    WHERE event_ts >= {{since:DateTime64(3, 'UTC')}}
+    """
+    a_res = client.query(actuals_sql, parameters={"since": actuals_since})
+    actuals_df = pd.DataFrame(a_res.result_rows, columns=a_res.column_names)
+
+    return forecasts_df, actuals_df
+
+
 def _generate_synthetic_pair(n_stations: int = 5, n_steps: int = 24) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Tạo dữ liệu giả lập (forecasts, actuals) để kiểm thử nhanh."""
     rng = np.random.default_rng(42)
@@ -234,6 +287,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="ML-08: Đánh giá độ chính xác dự báo theo phiên bản.")
     parser.add_argument("--forecasts", type=Path, help="Đường dẫn file Parquet/CSV chứa dự báo.")
     parser.add_argument("--actuals", type=Path, help="Đường dẫn file Parquet/CSV chứa số xe thực tế.")
+    parser.add_argument("--from-ch", action="store_true", help="Đọc dữ liệu dự báo và thực tế từ ClickHouse.")
+    parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=7,
+        help="Số ngày dữ liệu lấy từ ClickHouse khi dùng --from-ch (mặc định: 7).",
+    )
     parser.add_argument("--output", type=Path, help="Đường dẫn lưu bảng đánh giá (JSON hoặc Parquet).")
     parser.add_argument("--tolerance-minutes", type=int, default=5, help="Ngưỡng khớp thời gian (phút).")
     parser.add_argument("--synthetic", action="store_true", help="Chạy với dữ liệu giả lập.")
@@ -241,6 +301,17 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if args.synthetic:
         forecasts_df, actuals_df = _generate_synthetic_pair()
+    elif args.from_ch:
+        forecasts_df, actuals_df = load_forecasts_and_actuals_from_clickhouse(
+            lookback_days=args.lookback_days
+        )
+        if forecasts_df.empty or actuals_df.empty:
+            print(
+                f"Không đủ dữ liệu thật trong ClickHouse "
+                f"(forecast_rt={len(forecasts_df)}, station_status_rt={len(actuals_df)}); "
+                f"bỏ qua đánh giá độ chính xác (KHÔNG chạy synthetic)."
+            )
+            return
     elif args.forecasts and args.actuals:
         forecasts_df = (
             pd.read_parquet(args.forecasts)
@@ -253,7 +324,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             else pd.read_csv(args.actuals)
         )
     else:
-        parser.error("Cần truyền --synthetic hoặc cả --forecasts và --actuals.")
+        parser.error("Cần truyền --from-ch, --synthetic hoặc cả --forecasts và --actuals.")
         return
 
     acc_df = evaluate_forecast_accuracy(
