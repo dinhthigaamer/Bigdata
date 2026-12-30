@@ -21,7 +21,7 @@ docker compose ps -a
 ```
 
 **Trạng thái chuẩn:**
-- 11 container chạy nền ở trạng thái `Up` (riêng `kafka` và `clickhouse` hiển thị `healthy`).
+- 12 container chạy nền ở trạng thái `Up` (riêng `kafka`, `clickhouse`, và `seaweedfs` hiển thị `healthy`).
 - 2 container khởi tạo 1 lần (`kafka-init`, `serving-init`) ở trạng thái `Exited (0)`.
 
 ### 1.2. Lấy mật khẩu Airflow & kiểm tra các cổng UI
@@ -74,14 +74,14 @@ Kỳ vọng: tất cả trả `200` (riêng `:4040` trả `302` là bình thư�
 | Thời gian | Phần | Lệnh / Thao tác kỹ thuật | Lời dẫn gợi ý | Kết quả hiển thị (Expected) |
 | :--- | :--- | :--- | :--- | :--- |
 | **0:00 – 1:00** | **1. Tổng quan kiến trúc** | `docker compose ps -a` | Giới thiệu bài toán giám sát xe đạp công cộng NYC (Lyft/Citi Bike, Lime, Veo) theo **kiến trúc Lambda**: Ingestion → Kafka → Speed Layer & Batch Layer → ClickHouse → Grafana. | Toàn bộ service nền `Up`/`healthy`, 2 init container `Exited (0)`. |
-| **1:00 – 3:30** | **2. Ingestion & Speed Layer (Real-time)** | `./venv/bin/python -m ingestion.polling --once --sink kafka --kafka localhost:9092` | "Chạy một vòng thu thập dữ liệu live từ GBFS API và Open-Meteo, đẩy thẳng vào Kafka." *(Phải có `--sink kafka`, nếu không sẽ chỉ ghi file ra `./out`.)* | Log lấy `lyft_nyc` (~2521 trạm), `lime_new_york` (~1144 trạm, ~3984 xe), `veo-nyc`/`veo-nyq`, `weather/nyc` (20 bản ghi). |
-| | | `docker logs --tail 15 spark-speed` | "Spark Structured Streaming tiêu thụ từ Kafka, kiểm tra chất lượng, tính trạng thái trạm và phát cảnh báo." | `[Batch #N] input=3665 valid=3665 alerts_emitted=...` |
-| | | `docker exec clickhouse clickhouse-client -u bigdata --password bigdata123 -d bigdata -q "SELECT table, sum(rows) AS rows FROM system.parts WHERE database='bigdata' AND active GROUP BY table ORDER BY table FORMAT PrettyCompact"` | "Dữ liệu được ghi gần thời gian thực vào ClickHouse để phục vụ dashboard." | Có dữ liệu ở `station_latest`, `station_status_rt`, `alerts_log`, `weather_latest`, `pipeline_metrics` (tăng mỗi 15s). |
+| **1:00 – 3:30** | **2. Ingestion & Speed Layer (Real-time)** | `./venv/bin/python -m ingestion.polling --once --sink kafka --kafka localhost:9092` | "Chạy một vòng thu thập dữ liệu live từ GBFS API và Open-Meteo, đẩy thẳng vào Kafka." *(Phải có `--sink kafka`, nếu không sẽ chỉ ghi file ra `./out`.)* | Log lấy `lyft_nyc` (~2520 trạm), `lime_new_york` (~1144 trạm, ~4083 xe), `veo-nyc`/`veo-nyq`, `weather/nyc` (20 bản ghi). |
+| | | `docker logs --tail 15 spark-speed` | "Spark Structured Streaming tiêu thụ từ Kafka, kiểm tra chất lượng, tính trạng thái trạm và phát cảnh báo." | `[Metrics][Batch #N] ... input=... valid=...` và `[Batch #N] status_out=... \| status_rt=... \| alerts_emitted=...` |
+| | | `docker exec clickhouse clickhouse-client -u bigdata --password bigdata123 -d bigdata -q "SELECT table, sum(rows) AS rows FROM system.parts WHERE database='bigdata' AND active GROUP BY table ORDER BY table FORMAT PrettyCompact"` | "Dữ liệu được ghi gần thời gian thực vào ClickHouse để phục vụ dashboard." | Có dữ liệu ở `station_latest`, `station_status_rt`, `alerts_log`, `weather_latest`, `pipeline_metrics` (tăng mỗi 15s), `dim_station`, `station_district`, `station_flow_rt`, `station_flow_hourly_rt`, và `forecast_rt`. |
 | | | Mở **Grafana (`:3000`)** → `multimodal_map.json`, `pipeline_monitoring.json`, `system_status.json` (và mở nhanh **Spark Speed UI `:4040`**) | Chỉ vào bản đồ trạm, cảnh báo, độ trễ và throughput của pipeline. | Dashboard real-time hiển thị số liệu & trạng thái trạm. |
 | **3:30 – 6:00** | **3. Batch Layer & Airflow** | Kiểm tra các bucket trên SeaweedFS:<br>`docker exec gbfs-airflow python3 -c "import boto3, os; s3=boto3.client('s3', endpoint_url=os.environ['S3_ENDPOINT'], aws_access_key_id=os.environ['S3_ACCESS_KEY'], aws_secret_access_key=os.environ['S3_SECRET_KEY']); [print(b, len(s3.list_objects_v2(Bucket=b).get('Contents', []))) for b in ['bronze','silver','gold','models']]"` | "Song song với Speed, luồng Batch xử lý theo kiến trúc Medallion **Bronze → Silver → Gold** lưu trên SeaweedFS (S3-compatible)." | Liệt kê số file trong 4 bucket `bronze`, `silver`, `gold`, `models`. |
 | | | Mở **Airflow (`:8088`)**, **Unpause** DAG `gbfs_daily_batch_pipeline`. Nếu có lượt chạy treo ở ngày không có dữ liệu, xem mục 3.1 để xử lý. | "Airflow điều phối sensor kiểm tra dữ liệu Bronze, chạy Spark chuyển sang Silver, kiểm tra chất lượng, tổng hợp Gold và nạp vào ClickHouse." | DAG hiển thị không lỗi import; có thể xem Graph view & **Spark Master UI (`:8085`)**. |
 | | | Mở **Grafana (`:3000`)** → `batch_fusion.json`, `region_operator_comparison.json` | Giải thích số liệu tổng hợp theo khu vực và so sánh các nhà vận hành. | Dashboard Batch hiển thị dữ liệu lịch sử/tổng hợp. |
-| **6:00 – 8:00** | **4. ML Forecasting & Clustering** | Mở DAG `gbfs_nightly_ml_retrain` trên Airflow (`:8088`) và dashboard `ml_forecast_clusters.json` trên Grafana (`:3000`). | Trình bày pipeline `evaluate_forecast_accuracy → retrain_and_register_model → recluster_stations`, quản lý phiên bản model (`v1`, `v2`, `v3`, `latest`) trên SeaweedFS bucket `models`. | Hiển thị 3 bước pipeline ML & artifact model trên SeaweedFS. |
+| **6:00 – 8:00** | **4. ML Forecasting & Clustering** | Mở DAG `gbfs_nightly_ml_retrain` trên Airflow (`:8088`) và dashboard `ml_forecast_clusters.json` trên Grafana (`:3000`). | Trình bày pipeline `evaluate_forecast_accuracy → retrain_and_register_model → recluster_stations`, quản lý phiên bản model (`v1`..`v15`, `latest`) trên SeaweedFS bucket `models`. | Hiển thị 3 bước pipeline ML & artifact model trên SeaweedFS. |
 
 ### Danh sách dashboard Grafana trong repo
 
@@ -141,8 +141,8 @@ Kỳ vọng: `No data found`.
 
 ### 3.4. `ml-inference` báo `EndpointConnectionError` hoặc `AttributeError: 'super' object has no attribute 'get_params'`
 
-- **`EndpointConnectionError` lúc mới start:** Race condition vì `ml-inference` khởi động trước khi `seaweedfs` kịp mở cổng `8333`. Các chu kỳ sau (mỗi 5 phút) sẽ tự kết nối lại được.
-- **`AttributeError: 'super' object has no attribute 'get_params'` trong `lightgbm/sklearn.py`:** Do lệch phiên bản `lightgbm`/`scikit-learn` giữa `models/latest/model.pkl` đã lưu trong SeaweedFS và image `ml-inference`. Khi gặp lỗi này, `bigdata.forecast_rt` sẽ không có dữ liệu mới cho đến khi retrain lại model bằng đúng môi trường của container `ml-inference`.
+- **`EndpointConnectionError` lúc mới start (đã sửa trong `docker-compose.yml`):** Trước đây `ml-inference` chỉ đợi `seaweedfs` ở trạng thái `service_started` nên cycle 1 có thể lỗi kết nối cổng `8333` (tự hồi phục ở cycle 2 sau 5 phút). Đã thêm `healthcheck` cho `seaweedfs` (kiểm tra cổng `8333` và `/cluster/status` trên `9333`) và đổi `ml-inference` sang `depends_on: seaweedfs: condition: service_healthy`.
+- **`AttributeError: 'super' object has no attribute 'get_params'` trong `lightgbm/sklearn.py`:** Xảy ra nếu lệch phiên bản `lightgbm`/`scikit-learn` giữa `models/latest/model.pkl` đã lưu trong SeaweedFS và image `ml-inference`. Hiện tại `models/latest` (tương ứng `v4`) đã nạp thành công và ghi dữ liệu vào `bigdata.forecast_rt`. Nếu gặp lại lỗi này, hãy retrain model bằng đúng môi trường của container `ml-inference`.
 
 ### 3.5. `virtual-station-aggregator` báo `Commit failed: Local: No offset stored`
 

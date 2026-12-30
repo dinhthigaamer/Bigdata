@@ -9,8 +9,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from batch.config import BatchConfig, ClickHouseBatchConfig, KafkaConfig, S3Config, StorageLayout
-from batch.forecast_features import build_forecast_features_for_date, run_forecast_features
-from batch.gold_to_clickhouse import publish_gold_to_clickhouse
+from batch.forecast_features import FEATURE_COLUMNS, build_forecast_features_for_date, run_forecast_features
+from batch.gold_to_clickhouse import publish_forecast_features_to_clickhouse, publish_gold_to_clickhouse
 from batch.storage import ensure_local_layout
 
 
@@ -28,11 +28,17 @@ def _make_local_cfg(tmp_dir: str) -> BatchConfig:
 class _FakeClickHouseWriter:
     def __init__(self) -> None:
         self.flow_batches: list[list[dict]] = []
+        self.feature_batches: list[list[dict]] = []
         self.inserts: list[tuple[str, list[dict]]] = []
 
     def write_flow_batch(self, rows) -> int:
         batch = list(rows)
         self.flow_batches.append(batch)
+        return len(batch)
+
+    def write_forecast_features(self, rows) -> int:
+        batch = list(rows)
+        self.feature_batches.append(batch)
         return len(batch)
 
     def insert_rows(self, table: str, rows) -> int:
@@ -265,6 +271,64 @@ class BatT6Tests(unittest.TestCase):
             self.assertEqual(res_no_wm["watermark_rows_written"], 0)
             self.assertIsNone(res_no_wm["watermark_ts"])
             self.assertEqual(fake_writer_no_wm.inserts, [])
+
+    def test_publish_forecast_features_to_clickhouse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_local_cfg(tmp)
+            empty_res = publish_forecast_features_to_clickhouse(cfg, target_date="2026-11-10")
+            self.assertEqual(empty_res["status"], "NO_DATA")
+            self.assertEqual(empty_res["feature_rows_written"], 0)
+
+            feat_df = pd.DataFrame([{
+                "system_id": "lyft_nyc",
+                "station_id": "st-1",
+                "location_id": "nyc",
+                "event_date": "2026-11-10",
+                "feature_ts": datetime(2026, 11, 10, 11, 0, tzinfo=timezone.utc),
+                "bikes_available": 10.0,
+                "docks_available": 5.0,
+                "ebikes_available": 2.0,
+                "capacity": 15.0,
+                "occupancy_rate": 10.0 / 15.0,
+                "lag_5m_bikes": 9.0,
+                "lag_15m_bikes": 8.0,
+                "lag_30m_bikes": 7.0,
+                "lag_60m_bikes": None,
+                "delta_15m_bikes": 2.0,
+                "delta_30m_bikes": 3.0,
+                "rolling_mean_30m_bikes": 8.5,
+                "hour_utc": 11,
+                "minute_utc": 0,
+                "day_of_week": 1,
+                "is_weekend": 0,
+                "sin_hour": 0.258819,
+                "cos_hour": -0.965926,
+                "temperature_2m": 16.0,
+                "relative_humidity_2m": 60.0,
+                "precipitation": 0.0,
+                "wind_speed_10m": 3.0,
+                "weather_code": 1.0,
+                "label_bikes_15m": 11.0,
+                "label_bikes_30m": 12.0,
+                "label_bikes_60m": None,
+            }])
+            f_dir = cfg.storage.local_root / cfg.storage.gold_bucket / "forecast_features" / "date=2026-11-10"
+            f_dir.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.Table.from_pandas(feat_df, preserve_index=False), str(f_dir / "data.parquet"))
+
+            dry = publish_forecast_features_to_clickhouse(cfg, target_date="2026-11-10", dry_run=True)
+            self.assertEqual(dry["status"], "DRY_RUN")
+            self.assertEqual(dry["feature_rows_prepared"], 1)
+
+            fake_writer = _FakeClickHouseWriter()
+            res = publish_forecast_features_to_clickhouse(cfg, target_date="2026-11-10", writer=fake_writer)
+            self.assertEqual(res["status"], "OK")
+            self.assertEqual(res["feature_rows_written"], 1)
+            row = fake_writer.feature_batches[0][0]
+            self.assertEqual(set(FEATURE_COLUMNS) | {"computed_at"}, set(row.keys()))
+            self.assertIsNone(row["lag_60m_bikes"])
+            self.assertIsNone(row["label_bikes_60m"])
+            self.assertEqual(row["event_date"].isoformat(), "2026-11-10")
 
 
 if __name__ == "__main__":

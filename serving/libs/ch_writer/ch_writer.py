@@ -173,6 +173,9 @@ class ClickHouseWriter:
     def write_flow_batch(self, rows: Iterable[Row]) -> int:
         return self.insert_rows("station_flow_batch", list(rows))
 
+    def write_forecast_features(self, rows: Iterable[Row]) -> int:
+        return self.insert_rows("forecast_features_batch", list(rows))
+
     def write_forecast(self, rows: Iterable[Row]) -> int:
         return self.insert_rows("forecast_rt", list(rows))
 

@@ -203,12 +203,154 @@ def publish_gold_to_clickhouse(
             active_writer.close()
 
 
+_FEATURE_NULLABLE_FLOATS = (
+    "docks_available",
+    "ebikes_available",
+    "capacity",
+    "occupancy_rate",
+    "lag_5m_bikes",
+    "lag_15m_bikes",
+    "lag_30m_bikes",
+    "lag_60m_bikes",
+    "delta_15m_bikes",
+    "delta_30m_bikes",
+    "rolling_mean_30m_bikes",
+    "temperature_2m",
+    "relative_humidity_2m",
+    "precipitation",
+    "wind_speed_10m",
+    "weather_code",
+    "label_bikes_15m",
+    "label_bikes_30m",
+    "label_bikes_60m",
+)
+
+
+def _opt_float(val) -> Optional[float]:
+    if val is None or pd.isna(val):
+        return None
+    return float(val)
+
+
+def forecast_features_df_to_rows(
+    feat_df: pd.DataFrame,
+    computed_at: Optional[datetime] = None,
+) -> List[dict]:
+    """Chuyển bảng Gold `forecast_features` sang từng bản ghi khớp `bigdata.forecast_features_batch`."""
+    if feat_df.empty:
+        return []
+    ts_now = computed_at or datetime.now(timezone.utc)
+    rows: List[dict] = []
+
+    for r in feat_df.to_dict(orient="records"):
+        ev_date_raw = r["event_date"]
+        if isinstance(ev_date_raw, str):
+            ev_date = datetime.strptime(ev_date_raw[:10], "%Y-%m-%d").date()
+        elif isinstance(ev_date_raw, datetime):
+            ev_date = ev_date_raw.date()
+        else:
+            ev_date = ev_date_raw
+
+        f_ts = pd.Timestamp(r["feature_ts"])
+        if f_ts.tzinfo is None:
+            f_ts = f_ts.tz_localize("UTC")
+        else:
+            f_ts = f_ts.tz_convert("UTC")
+
+        row = {
+            "system_id": str(r["system_id"]),
+            "station_id": str(r["station_id"]),
+            "location_id": "" if r.get("location_id") is None or pd.isna(r.get("location_id")) else str(r["location_id"]),
+            "event_date": ev_date,
+            "feature_ts": f_ts.to_pydatetime(),
+            "bikes_available": float(r["bikes_available"]),
+            "hour_utc": int(r["hour_utc"]),
+            "minute_utc": int(r["minute_utc"]),
+            "day_of_week": int(r["day_of_week"]),
+            "is_weekend": int(r["is_weekend"]),
+            "sin_hour": float(r["sin_hour"]),
+            "cos_hour": float(r["cos_hour"]),
+            "computed_at": ts_now,
+        }
+        for col in _FEATURE_NULLABLE_FLOATS:
+            row[col] = _opt_float(r.get(col))
+        rows.append(row)
+    return rows
+
+
+def publish_forecast_features_to_clickhouse(
+    cfg: BatchConfig,
+    target_date: Optional[str] = None,
+    writer=None,
+    dry_run: bool = False,
+    skip_if_unreachable: bool = False,
+    chunk_size: int = 5000,
+) -> dict:
+    """Đọc `gold/forecast_features` và ghi vào `bigdata.forecast_features_batch`."""
+    dates = [target_date] if target_date else list_date_partitions(cfg, "gold", "forecast_features")
+    frames = []
+    for d in dates:
+        if not d:
+            continue
+        fs, root = resolve_pyarrow_fs_and_path(cfg, "gold", "forecast_features", f"date={d}")
+        df = read_parquet_dir(fs, root)
+        if not df.empty:
+            frames.append(df)
+
+    if not frames:
+        return {
+            "status": "NO_DATA",
+            "dates_loaded": [],
+            "feature_rows_prepared": 0,
+            "feature_rows_written": 0,
+        }
+
+    feat_df = pd.concat(frames, ignore_index=True)
+    now_utc = datetime.now(timezone.utc)
+    feat_rows = forecast_features_df_to_rows(feat_df, computed_at=now_utc)
+
+    summary = {
+        "status": "DRY_RUN" if dry_run else "OK",
+        "dates_loaded": sorted({str(d) for d in feat_df["event_date"].unique()}),
+        "feature_rows_prepared": len(feat_rows),
+        "feature_rows_written": 0,
+    }
+    if dry_run:
+        log.info("[Gold:features->CH] DRY_RUN: %d dòng forecast_features_batch", len(feat_rows))
+        return summary
+
+    allow_skip = skip_if_unreachable or os.getenv("CH_SKIP_IF_UNREACHABLE", "false").lower() == "true"
+    own_writer = writer is None
+    active_writer = writer
+
+    try:
+        if active_writer is None:
+            active_writer = _create_ch_writer(cfg)
+        written = 0
+        for i in range(0, len(feat_rows), chunk_size):
+            written += active_writer.write_forecast_features(feat_rows[i : i + chunk_size])
+        summary["feature_rows_written"] = written
+        log.info("[Gold:features->CH] Đã ghi %d dòng forecast_features_batch", written)
+        return summary
+    except Exception as exc:
+        if allow_skip:
+            log.warning("[Gold:features->CH] Bỏ qua do không kết nối được ClickHouse (%s): %s", cfg.clickhouse.host, exc)
+            summary["status"] = "SKIPPED_UNREACHABLE"
+            summary["error"] = str(exc)
+            return summary
+        raise
+    finally:
+        if own_writer and active_writer is not None:
+            active_writer.close()
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="BAT-T6: Đẩy Gold station_hourly vào ClickHouse station_flow_batch")
+    ap = argparse.ArgumentParser(description="BAT-T6: Đẩy Gold station_hourly và forecast_features vào ClickHouse")
     ap.add_argument("--date", default=None, help="Ngày cần đẩy (YYYY-MM-DD); bỏ trống để đẩy tất cả phân vùng")
     ap.add_argument("--dry-run", action="store_true", help="Chỉ kiểm tra dữ liệu & schema, không kết nối ClickHouse")
     ap.add_argument("--skip-if-unreachable", action="store_true", help="Không fail job nếu ClickHouse chưa bật")
     ap.add_argument("--no-watermark", action="store_true", help="Không cập nhật batch_watermark (dùng khi backfill ngày cũ)")
+    ap.add_argument("--skip-features", action="store_true", help="Không đẩy gold/forecast_features vào forecast_features_batch")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -221,6 +363,14 @@ def main() -> None:
         skip_if_unreachable=args.skip_if_unreachable,
         update_watermark=not args.no_watermark,
     )
+    if not args.skip_features:
+        feat_result = publish_forecast_features_to_clickhouse(
+            cfg,
+            target_date=args.date,
+            dry_run=args.dry_run,
+            skip_if_unreachable=args.skip_if_unreachable,
+        )
+        result["forecast_features"] = feat_result
     print("\nTổng kết gold_to_clickhouse:", json.dumps(result, indent=2, ensure_ascii=False))
 
 

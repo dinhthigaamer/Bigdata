@@ -275,6 +275,11 @@ services:
     volumes:
       - seaweedfs_data:/data
       - ./batch/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: [ "CMD-SHELL", "nc -z 127.0.0.1 8333 && wget -qO- http://127.0.0.1:9333/cluster/status >/dev/null || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     networks:
       - kafka-docker_default
     restart: unless-stopped
@@ -412,7 +417,7 @@ services:
       serving-init:
         condition: service_completed_successfully
       seaweedfs:
-        condition: service_started
+        condition: service_healthy
     environment:
       PYTHONPATH: /app
       CH_HOST: clickhouse

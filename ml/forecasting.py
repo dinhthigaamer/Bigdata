@@ -214,9 +214,7 @@ def load_features_from_clickhouse(
     database: str | None = None,
     lookback_days: int = 7,
 ) -> pd.DataFrame:
-    """Load station status, dim_station, and weather from ClickHouse and build training features."""
-    from ml.features import build_features_batch
-
+    """Load precomputed batch training features from ClickHouse `forecast_features_batch`."""
     db = database or os.getenv("CH_DATABASE") or os.getenv("CH_DB") or "bigdata"
     if client is None:
         import clickhouse_connect
@@ -230,52 +228,53 @@ def load_features_from_clickhouse(
         )
 
     since = datetime.now(timezone.utc) - timedelta(days=max(1, int(lookback_days)))
-    weather_since = since - timedelta(hours=6)
 
-    status_sql = f"""
+    sql = f"""
     SELECT
         system_id,
         station_id,
-        coalesce(last_reported, event_ts) AS last_reported,
-        num_bikes_available,
-        num_docks_available,
-        num_ebikes_available,
-        num_bikes_disabled,
-        num_docks_disabled,
-        is_virtual
-    FROM {db}.station_status_rt FINAL
-    WHERE event_ts >= {{since:DateTime64(3, 'UTC')}}
-    """
-    st_res = client.query(status_sql, parameters={"since": since})
-    status_df = pd.DataFrame(st_res.result_rows, columns=st_res.column_names)
-    if status_df.empty:
-        return pd.DataFrame()
-
-    info_sql = f"""
-    SELECT system_id, station_id, capacity, updated_at
-    FROM {db}.dim_station FINAL
-    """
-    info_res = client.query(info_sql)
-    info_df = pd.DataFrame(info_res.result_rows, columns=info_res.column_names)
-
-    weather_sql = f"""
-    SELECT
         location_id,
-        time,
-        data_type,
-        fetch_time,
+        event_date,
+        feature_ts,
+        bikes_available,
+        docks_available,
+        ebikes_available,
+        capacity,
+        occupancy_rate,
+        lag_5m_bikes,
+        lag_15m_bikes,
+        lag_30m_bikes,
+        lag_60m_bikes,
+        delta_15m_bikes,
+        delta_30m_bikes,
+        rolling_mean_30m_bikes,
+        hour_utc,
+        minute_utc,
+        day_of_week,
+        is_weekend,
+        sin_hour,
+        cos_hour,
         temperature_2m,
         relative_humidity_2m,
         precipitation,
         wind_speed_10m,
-        weather_code
-    FROM {db}.weather_latest FINAL
-    WHERE time >= {{since:DateTime('UTC')}}
+        weather_code,
+        label_bikes_15m,
+        label_bikes_30m,
+        label_bikes_60m
+    FROM {db}.forecast_features_batch FINAL
+    WHERE feature_ts >= {{since:DateTime64(3, 'UTC')}}
+    ORDER BY system_id, station_id, feature_ts
     """
-    w_res = client.query(weather_sql, parameters={"since": weather_since})
-    weather_df = pd.DataFrame(w_res.result_rows, columns=w_res.column_names)
+    res = client.query(sql, parameters={"since": since})
+    df = pd.DataFrame(res.result_rows, columns=res.column_names)
+    if df.empty:
+        return df
 
-    return build_features_batch(status_df, info_df, weather_df, include_labels=True)
+    df["feature_ts"] = pd.to_datetime(df["feature_ts"], utc=True)
+    if "event_date" in df.columns:
+        df["event_date"] = df["event_date"].astype(str)
+    return df
 
 
 def _make_synthetic_dataset(n_steps: int = 240, n_stations: int = 5) -> pd.DataFrame:
@@ -327,7 +326,7 @@ def _make_synthetic_dataset(n_steps: int = 240, n_stations: int = 5) -> pd.DataF
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Train & evaluate LightGBM forecaster (ML-05)")
     parser.add_argument("--input", type=Path, help="Path to forecast_features parquet/csv file")
-    parser.add_argument("--from-ch", action="store_true", help="Load raw history from ClickHouse and build features")
+    parser.add_argument("--from-ch", action="store_true", help="Load precomputed training features from ClickHouse forecast_features_batch")
     parser.add_argument(
         "--lookback-days",
         type=int,
@@ -365,7 +364,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.from_ch:
         df = load_features_from_clickhouse(lookback_days=args.lookback_days)
         if df.empty:
-            print("No station status rows found in ClickHouse; skipping model retraining.")
+            print("No forecast_features_batch rows found in ClickHouse; skipping model retraining.")
             return
         train_df, val_df, test_df = time_based_split(df)
         missing_horizons = [

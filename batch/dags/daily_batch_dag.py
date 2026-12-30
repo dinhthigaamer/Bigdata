@@ -114,7 +114,7 @@ try:
 
         forecast_features = BashOperator(
             task_id="forecast_features",
-            bash_command='cd /opt/workspace && if [ "${BATCH_SKIP_ML_FEATURES:-true}" = "true" ]; then echo "Skipping forecast_features (BATCH_SKIP_ML_FEATURES=true)"; else python -m batch.forecast_features --date {{ ds }}; fi',
+            bash_command='cd /opt/workspace && if [ "${BATCH_SKIP_ML_FEATURES:-false}" = "true" ]; then echo "Skipping forecast_features (BATCH_SKIP_ML_FEATURES=true)"; else python -m batch.forecast_features --date {{ ds }}; fi',
         )
 
         gold_to_clickhouse = BashOperator(
